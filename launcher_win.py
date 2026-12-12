@@ -10,7 +10,8 @@ Double-click the exe and it:
      shows the error and keeps the window open,
   4. starts cloudflared (bundled / PATH / winget) and reads the public URL,
   5. prints URL + token in one block and copies it to the clipboard,
-  6. shows a tiny always-on-top "agent working" circle.
+  6. shows the desktop companion: a little character at a desk who shows
+     what the agent is doing (overlay_char.py).
 
 Everything is written to a log file next to the exe (agent_bridge.log) so a
 failed run can be diagnosed. The exe is built as a CONSOLE app so you can see
@@ -22,6 +23,8 @@ PyInstaller builds this file into agent_bridge.exe (see agent_bridge.spec).
 
 from __future__ import annotations
 
+import faulthandler
+import json
 import logging
 import os
 import re
@@ -45,6 +48,8 @@ APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "agent-bridge"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 TOKEN_FILE = APP_DIR / "token"
 TUNNEL_URL_FILE = APP_DIR / "tunnel.url"
+TUNNEL_HISTORY_FILE = APP_DIR / "tunnel_history.json"
+TUNNEL_PIDS_FILE = APP_DIR / "cloudflared_pids.json"
 OVERLAY_OFF_FLAG = APP_DIR / "overlay.off"
 
 HOST = "127.0.0.1"
@@ -65,14 +70,51 @@ def _exe_dir() -> Path:
     return Path(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _keep_previous(path: Path, keep: int = 3) -> None:
+    """agent_bridge.log -> .1 -> .2 … — the log of a run that crashed is the
+    one you need, and it used to be overwritten by the restart (#L1)."""
+    try:
+        if not path.exists():
+            return
+        path.with_name(f"{path.name}.{keep}").unlink(missing_ok=True)
+        for i in range(keep - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{i}")
+            if src.exists():
+                src.replace(path.with_name(f"{path.name}.{i + 1}"))
+        path.replace(path.with_name(f"{path.name}.1"))
+    except Exception:
+        pass
+
+
+_CRASH_FILE = {"f": None}
+
+
+def _enable_crash_dumps(log_dir: Path) -> Path | None:
+    """faulthandler writes the Python stack of EVERY thread to crash.log when
+    the process dies natively (access violation 0xc0000005 etc.) — exactly
+    the crash class of #CB1, which used to leave no trace at all."""
+    path = log_dir / "crash.log"
+    try:
+        f = open(path, "a", encoding="utf-8")
+        f.write(f"\n===== run started {time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()}\n")
+        f.flush()
+        faulthandler.enable(file=f, all_threads=True)
+        _CRASH_FILE["f"] = f          # keep it open for the life of the process
+        return path
+    except Exception:
+        return None
+
+
 def _setup_logging() -> Path:
     """Log to agent_bridge.log next to the exe (fallback: %APPDATA%), and to
-    the console. Returns the path actually used."""
+    the console. Previous runs are kept as agent_bridge.log.1/.2/.3.
+    Returns the path actually used."""
     candidates = [_exe_dir() / "agent_bridge.log", APP_DIR / "agent_bridge.log"]
     handlers = []
     used = candidates[-1]
     for path in candidates:
         try:
+            _keep_previous(path)
             fh = logging.FileHandler(path, mode="w", encoding="utf-8")
             handlers.append(fh)
             used = path
@@ -141,8 +183,11 @@ def start_bridge(token: str, host: str, port: int) -> None:
         try:
             import bridge_v3        # builds the FastAPI app with this token
             import uvicorn
+            # log_config=None: uvicorn's own loggers propagate to our root
+            # handler, so its errors land in agent_bridge.log instead of
+            # only the console window nobody can read remotely (#L1).
             config = uvicorn.Config(bridge_v3.app, host=host, port=port,
-                                    log_level="warning")
+                                    log_level="warning", log_config=None)
             server = uvicorn.Server(config)
             log.info("uvicorn starting on %s:%d ...", host, port)
             server.run()            # blocks until the server stops
@@ -197,7 +242,165 @@ def ensure_cloudflared() -> str | None:
     return find_cloudflared()
 
 
+# ---- #P1: no more orphaned cloudflared processes -------------------------
+# A hard crash can't run atexit, so the old tunnel kept serving (and the next
+# start added another). Two layers now:
+#  1. cloudflared is placed in a Windows JOB OBJECT with KILL_ON_JOB_CLOSE:
+#     when this process dies for ANY reason, Windows closes the job handle and
+#     kills cloudflared with it.
+#  2. at startup, cloudflared processes left over from earlier runs (recorded
+#     PIDs, or orphans whose parent is gone and that point at our local port
+#     range) are killed before a new tunnel starts.
+_JOB = {"h": None}
+
+
+def _kill_on_close_job():
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes as W
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _IO(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _BASIC(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", W.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", W.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", W.DWORD),
+                    ("SchedulingClass", W.DWORD)]
+
+    class _EXT(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _BASIC), ("IoInfo", _IO),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32.CreateJobObjectW.restype = W.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+    k32.SetInformationJobObject.restype = W.BOOL
+    k32.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+    k32.AssignProcessToJobObject.restype = W.BOOL
+    k32.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(f"CreateJobObject failed ({ctypes.get_last_error()})")
+    info = _EXT()
+    info.BasicLimitInformation.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        raise OSError(f"SetInformationJobObject failed ({ctypes.get_last_error()})")
+    return job, k32
+
+
+def _bind_to_job(proc: subprocess.Popen) -> bool:
+    try:
+        if _JOB["h"] is None:
+            _JOB["h"] = _kill_on_close_job()
+        if not _JOB["h"]:
+            return False
+        job, k32 = _JOB["h"]
+        return bool(k32.AssignProcessToJobObject(job, int(proc._handle)))
+    except Exception as e:
+        log.warning("could not tie cloudflared to this process (%s) — relying on "
+                    "startup cleanup instead", e)
+        return False
+
+
+def _load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _save_json(path: Path, data) -> None:
+    try:
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_OUR_URL = re.compile(r"https?://127\.0\.0\.1:(\d+)")
+
+
+def reap_old_tunnels() -> int:
+    """Kill cloudflared processes left behind by earlier (crashed) runs."""
+    recorded = {int(r["pid"]): r for r in _load_json(TUNNEL_PIDS_FILE, [])
+                if isinstance(r, dict) and r.get("pid")}
+    killed = 0
+    try:
+        import psutil
+    except Exception:
+        psutil = None
+    if psutil is None:              # fallback: only the PIDs we recorded ourselves
+        for pid in recorded:
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                               capture_output=True, text=True)
+            if "cloudflared" in (r.stdout or "").lower():
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+                killed += 1
+        _save_json(TUNNEL_PIDS_FILE, [])
+        return killed
+    for p in psutil.process_iter(["pid", "name", "cmdline", "ppid", "create_time"]):
+        try:
+            if "cloudflared" not in (p.info["name"] or "").lower():
+                continue
+            cmd = " ".join(p.info["cmdline"] or [])
+            m = _OUR_URL.search(cmd)
+            rec = recorded.get(p.info["pid"])
+            ours = rec is not None and abs(float(rec.get("create_time", 0))
+                                           - p.info["create_time"]) < 2
+            orphan = (m and 8765 <= int(m.group(1)) <= 8790
+                      and not psutil.pid_exists(p.info["ppid"] or 0))
+            if ours or orphan:
+                log.info("stopping leftover cloudflared pid=%s (%s)", p.info["pid"],
+                         "recorded by an earlier run" if ours else "orphaned")
+                p.kill()
+                killed += 1
+        except Exception:
+            continue
+    _save_json(TUNNEL_PIDS_FILE, [])
+    return killed
+
+
+def _record_tunnel_pid(proc: subprocess.Popen, port: int) -> None:
+    ct = 0.0
+    try:
+        import psutil
+        ct = psutil.Process(proc.pid).create_time()
+    except Exception:
+        pass
+    _save_json(TUNNEL_PIDS_FILE, [{"pid": proc.pid, "create_time": ct, "port": port}])
+
+
+def _record_tunnel_url(url: str) -> None:
+    """tunnel_history.json — /status reports current + previous URL so an
+    agent can see that the URL changed (#S3)."""
+    hist = _load_json(TUNNEL_HISTORY_FILE, [])
+    if not isinstance(hist, list):
+        hist = []
+    if hist and hist[-1].get("url") == url:
+        return
+    prev = hist[-1].get("url") if hist else None
+    hist.append({"url": url, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": os.getpid()})
+    _save_json(TUNNEL_HISTORY_FILE, hist[-20:])
+    if prev:
+        log.info("tunnel URL changed: %s -> %s (old links no longer work)", prev, url)
+
+
 def start_tunnel(exe: str, host: str, port: int) -> subprocess.Popen | None:
+    try:
+        TUNNEL_URL_FILE.unlink(missing_ok=True)    # never report the previous run's URL
+    except Exception:
+        pass
     try:
         proc = subprocess.Popen(
             [exe, "tunnel", "--url", f"http://{host}:{port}"],
@@ -206,6 +409,10 @@ def start_tunnel(exe: str, host: str, port: int) -> subprocess.Popen | None:
     except Exception as e:
         log.warning("could not start cloudflared: %s", e)
         return None
+    tied = _bind_to_job(proc)
+    _record_tunnel_pid(proc, port)
+    log.info("cloudflared pid=%s (%s)", proc.pid,
+             "stops automatically with this program" if tied else "recorded for cleanup")
 
     def _pump():
         for line in iter(proc.stdout.readline, ""):
@@ -216,6 +423,7 @@ def start_tunnel(exe: str, host: str, port: int) -> subprocess.Popen | None:
                     TUNNEL_URL_FILE.write_text(url, encoding="utf-8")
                 except Exception:
                     pass
+                _record_tunnel_url(url)
                 _announce(url)
 
     threading.Thread(target=_pump, daemon=True).start()
@@ -290,10 +498,17 @@ def show_error(title: str, message: str) -> None:
 
 
 # ---------------------------------------------------------------- floating overlay
-def run_overlay(stop_evt: threading.Event) -> None:
+def run_overlay(stop_evt: threading.Event, host: str = HOST, port: int = PORT,
+                token: str = "") -> None:
+    """The desktop companion (overlay_char.py): a little character at a desk
+    who shows what the agent is doing — the command it runs, the screenshot it
+    just took, clicks, typing, errors. Right-click hides her (dashboard turns
+    her back on); double-click opens the dashboard."""
     try:
-        import tkinter as tk
-    except Exception:
+        import tkinter as tk  # noqa: F401
+        import overlay_char
+    except Exception as e:
+        log.warning("desktop companion unavailable (%s)", e)
         while not stop_evt.is_set():
             time.sleep(0.5)
         return
@@ -302,32 +517,26 @@ def run_overlay(stop_evt: threading.Event) -> None:
     except Exception:
         bridge_v3 = None
 
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.attributes("-topmost", True)
-    try:
-        root.attributes("-alpha", 0.92)
-    except Exception:
-        pass
-    S = 56
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{S}x{S}+{sw - S - 26}+{sh - S - 90}")
-    cv = tk.Canvas(root, width=S, height=S, highlightthickness=0, bg="#0f1115")
-    cv.pack()
-    ring = cv.create_oval(8, 8, S - 8, S - 8, fill="#39404d", outline="#2a2f3a", width=2)
-    dot = cv.create_text(S / 2, S / 2, text="", fill="#0f1115", font=("Segoe UI", 12, "bold"))
+    def get_state() -> dict:
+        if bridge_v3 is None:
+            return {}
+        with bridge_v3._ACT_LOCK:
+            events = [dict(e) for e in list(bridge_v3.ACTIVITY)[-6:]]
+        shot = bridge_v3.LAST_SHOT
+        return {"busy": bridge_v3.BUSY["n"], "events": events,
+                "shot_png": shot["png"], "shot_ts": shot["ts"]}
 
-    def _down(e):
-        root._dx, root._dy = e.x, e.y
+    def hide():
+        try:
+            OVERLAY_OFF_FLAG.write_text("off", encoding="utf-8")
+        except Exception:
+            pass
 
-    def _drag(e):
-        root.geometry(f"+{root.winfo_x() + e.x - root._dx}+{root.winfo_y() + e.y - root._dy}")
-    cv.bind("<Button-1>", _down)
-    cv.bind("<B1-Motion>", _drag)
+    root, buddy = overlay_char.make_window(
+        get_state, on_hide=hide, on_open=lambda: open_dashboard(host, port, token))
+    shown = {"v": True}
 
-    phase = {"n": 0, "shown": True}
-
-    def tick():
+    def watch():
         if stop_evt.is_set():
             try:
                 root.destroy()
@@ -335,23 +544,16 @@ def run_overlay(stop_evt: threading.Event) -> None:
                 pass
             return
         hidden = OVERLAY_OFF_FLAG.exists()
-        if hidden and phase["shown"]:
-            root.withdraw(); phase["shown"] = False
-        elif not hidden and not phase["shown"]:
-            root.deiconify(); phase["shown"] = True
-        if not hidden and bridge_v3 is not None:
-            la = getattr(bridge_v3, "LAST_ACTION", {"ts": 0})
-            active = la.get("ts", 0) > 0 and (time.time() - la["ts"]) <= 2.0
-            if active:
-                phase["n"] ^= 1
-                cv.itemconfig(ring, fill="#4aa3ff" if phase["n"] else "#2f7fd6")
-                cv.itemconfig(dot, text="●")
-            else:
-                cv.itemconfig(ring, fill="#39404d")
-                cv.itemconfig(dot, text="")
-        root.after(400, tick)
+        if hidden and shown["v"]:
+            root.withdraw()
+            shown["v"] = False
+        elif not hidden and not shown["v"]:
+            root.deiconify()
+            shown["v"] = True
+        root.after(400, watch)
 
-    tick()
+    buddy.tick()
+    watch()
     try:
         root.mainloop()
     except Exception:
@@ -368,12 +570,20 @@ def main() -> None:
         pass
 
     log_path = _setup_logging()
+    os.environ["BRIDGE_LOG_FILE"] = str(log_path)          # shown in /status
+    crash_path = _enable_crash_dumps(log_path.parent)
     log.info("=" * 62)
     log.info("agent-bridge (Windows) starting")
     log.info("exe/frozen=%s  python=%s", getattr(sys, "frozen", False), sys.version.split()[0])
     log.info("exe dir=%s", _exe_dir())
     log.info("cwd=%s", os.getcwd())
-    log.info("log file=%s", log_path)
+    log.info("log file=%s  (previous runs: %s.1 … .3)", log_path, log_path.name)
+    if crash_path:
+        log.info("native-crash dumps -> %s", crash_path)
+    state = Path.home() / "local-mcp-bridge"
+    log.info("every request is ALSO in the full audit log -> %s", state / "audit.log")
+    log.info("(this file gets one line per request; audit.log has the bodies; "
+             "tracebacks -> %s)", state / "errors.log")
     log.info("=" * 62)
 
     global PORT
@@ -390,7 +600,8 @@ def main() -> None:
             "The local server did not start listening on "
             f"{HOST}:{PORT} within 25 seconds, and no error was raised.\n"
             "An old copy may still be holding the port — open Task Manager, end\n"
-            "every 'agent_bridge' and 'cloudflared' process, then run this again.")
+            "every 'agent_bridge' process, then run this again. (Leftover\n"
+            "'cloudflared' processes are now stopped automatically.)")
         msg = ("agent-bridge could not start its local server, so the dashboard\n"
                "was NOT opened.\n\n"
                f"Log file: {log_path}\n"
@@ -400,6 +611,13 @@ def main() -> None:
         return
 
     log.info("bridge is listening on %s:%d", HOST, PORT)
+
+    try:
+        n = reap_old_tunnels()
+        if n:
+            log.info("stopped %d leftover cloudflared process(es) from earlier runs", n)
+    except Exception as e:
+        log.warning("leftover-tunnel cleanup failed: %s", e)
 
     exe = ensure_cloudflared()
     tunnel = None
@@ -417,10 +635,11 @@ def main() -> None:
     stop_evt = threading.Event()
     import atexit
     atexit.register(lambda: tunnel and tunnel.terminate())
-    log.info("Running. A small 'agent working' circle sits in the corner "
-             "(turn it off in the dashboard). Close this window to stop.")
+    log.info("Running. Your desktop companion shows what the agent is doing "
+             "(right-click her to hide; turn her back on in the dashboard). "
+             "Close this window to stop.")
     try:
-        run_overlay(stop_evt)
+        run_overlay(stop_evt, HOST, PORT, token)
     except KeyboardInterrupt:
         pass
     finally:

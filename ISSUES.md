@@ -436,7 +436,53 @@ PyInstaller is not a cross-compiler. The GitHub Actions workflow
 uploads `agent_bridge.exe` as a run artifact. A Release is attached only when a
 `v*` tag is pushed — nothing goes public until you tag.
 
-### #WIN7 — shell is PowerShell, and it's less battle-tested than bash
-The Windows shell path uses a prompt-function marker; multi-line / interactive
-prompts are less proven than the Linux bash path. If a command hangs, use
-`/shell/drain` and prefer `/jobs/start` for anything long (same as #T1).
+### #WIN7 — the PowerShell session (fixed in v3.4, see #SH1)
+`/shell/*` on Windows is a persistent PowerShell. Each command is sent
+base64-encoded, parsed as one block and followed by a numbered sentinel line, so
+multi-line scripts, syntax errors and non-ASCII text are all safe. Ctrl+C can't
+travel through a pipe: `/shell/type "\x03"` restarts the session instead.
+Anything long still belongs in `/jobs/start` (#T1).
+
+
+## 13. 🧪 v3.4 — Windows field test (Dec 2026) — every finding and its fix
+
+A live session on Windows 11 (elevated bridge, trycloudflare) found these.
+Each line: what broke → why → what v3.4 does.
+
+| tag | what broke | root cause | fix |
+|---|---|---|---|
+| **#CB1** 🔴 | `/clipboard` GET/POST killed the whole process (0xc0000005 in `_ctypes.pyd`) | no `argtypes`/`restype`: ctypes truncated 64-bit `GlobalLock` pointers to 32 bits | every user32/kernel32 call declared once (`_declare_prototypes`); bounded clipboard read; `GlobalFree` on failure; clipboard-busy retry |
+| **#SH1** 🟠 | `/shell/*` 500 on every call | `powershell -Command -` never calls `prompt()`, so the marker never came; also `PopenSpawn` has no `isalive()` so every call would have started a NEW shell | numbered sentinel after each command, command sent base64 + parsed as one block; `alive()` uses `proc.poll()` |
+| **#L1** 🟠 | 500s missing from `audit.log` and `agent_bridge.log` | audit line written only after a successful `call_next`; uvicorn logged to the console only | middleware catches route exceptions → JSON 500 with `request_id` + `/admin/errors` traceback; `log_config=None` sends uvicorn errors into the log file |
+| **#LOG1** 🟠 | "no durable record of what ran" → corrected: durable, but never rotated, silent in `agent_bridge.log`, stored typed passwords, logged junk bodies of unauthenticated requests | the log is at `~/local-mcp-bridge/audit.log` while the README said `%APPDATA%`; entries were written after the fact, lacked IP, cut at 300 chars, multipart bodies broke lines | REQ line fsync'd before the route runs + RES line after; client IP (`cf-connecting-ip`) + via tunnel/local; GET query strings logged; rotation 10 MB × 6; typed/clipboard text + secret-named fields + the token redacted; one metadata line per request in `agent_bridge.log` and the launcher banner names audit.log; wrong-token bodies never stored; path in `/status`; README corrected |
+| **#P1** 🟠 | 5× cloudflared after crashes, old URLs still live | a hard crash can't run `atexit` | cloudflared runs in a kill-on-close Job Object; startup kills recorded/orphaned tunnels |
+| **#F2/#W3/#PA1** 🔴 | `/win/focus` said ok while Windows refused; keys went to Chrome | `SetForegroundWindow`'s BOOL ignored (foreground lock) | `force_foreground`: plain → AttachThreadInput → double-Alt nudge → SwitchToThisWindow, each **verified** with `GetForegroundWindow`; ok:false + real foreground otherwise. Minimized windows are restored, maximized ones stay maximized |
+| **#U3** 🟠 | keys/typing had no target guarantee | input goes wherever focus is at that instant | `/gui/keys`, `/gui/type` and batch steps accept `"window"`/`"handle"` (focus + verify first, 409 and nothing sent if refused); replies carry `target_window` and warn if focus moved mid-send |
+| **#U2** 🟡 | `/ui/*` ignored `title_contains`, acted on the foreground window; `ui_click` took the first of N matches | free-form dict bodies; `_window_root` fell back to the foreground window | Pydantic bodies with `extra="forbid"` (422 names the bad key + shows usage); `window`/`title`/`title_contains` all accepted; a missing window is an error; exact-name and clickable matches win, still-ambiguous → ok:false + candidates + `index` |
+| **#X1** 🔵 | element wait failed with no hint why | same foreground fallback; one error for two cases | says `window_found` true/false and which window it searched |
+| **#K1** 🔵 | `escape` rejected; `alt+left` did nothing | no aliases; arrows sent without `KEYEVENTF_EXTENDEDKEY` → read as **Numpad 4**, so Alt+Left was an Alt-code | aliases (escape, return, del, pgup…), browserback/forward/refresh keys, extended-key flag + scan codes |
+| **#D1/#LS1** 🔵 | "shell = PowerShell" but `/run` was cmd.exe; quoting through cmd→PS was a minefield | docs wrong; only cmd path existed | docs fixed; `"shell": "powershell"` runs the script from a temp file via a fixed runner — no quoting layer, no 8191-char limit, real exit codes, CLIXML stderr decoded |
+| **#RUN1** 🟡 | failed commands looked like success | exit code only inside the text | `exit_code`, `ok`, `stdout`, `stderr`, `timed_out` fields (HTTP 200 = the bridge ran it); audit RES line shows `exit=` |
+| **#R1** 🟠 | `/read` returned 560 chars of a 7140-byte log | most likely a race: the game rewrote the log between checks (the header said 560 chars — the bridge read what was there). Either way the reply couldn't prove it | reply carries `total_bytes`, `total_chars`, `truncated`, `next_offset`; `offset`, `max_chars`, `tail` params; UTF-16/BOM files decode properly |
+| **#D2/#SEC1** 🔴 | upload needed an undocumented `path`; wrote anywhere (incl. `C:\Windows`) as admin | no defaults, no roots | `path` optional (→ `~/Downloads/<name>`), folder paths allowed, writes limited to home + temp (`BRIDGE_WRITE_ROOTS` to change), `overwrite=true` required to replace, atomic write, audit logs the target |
+| **#DL1** 🟡 | `POST /files/download` → 405 | GET-only | POST `{"path": ...}` works too |
+| **#PYW1/#LAUNCH1** 🔴 | `/win/launch` → `window_ready:false`, app already dead, no reason | child output discarded; waited for **cmd.exe's** pid, which never owns a window | child stdout/stderr captured to a log; startup crash → ok:false + exit code + `output_tail`; any new window from a new process counts |
+| **#SHOT1** 🟡 | no way to capture one window with `/shot` | — | `/shot {"window": "...", "focus": true}` crops to the window's visible frame (DWM bounds) |
+| **#S3** 🔵 | `"session": "?"`, URL changed silently, audit log 90 % dashboard polls | placeholder; no history; polls audited | real session name; `tunnel_history.json` → `previous_tunnel_url`/`tunnel_changed` in `/status` + dashboard banner; dashboard polls not audited (unless they fail) |
+| **#T1** 🟠 | quick tunnel 530/502 for ~25 s | Cloudflare-side blip, bridge untouched | can't be fixed in the bridge: `agent/bridge.sh` GETs retry with backoff; POSTs are not auto-retried (they may already have run — check `/admin/audit`) |
+
+### Round 4 (deep probe)
+
+| tag | what broke | root cause | fix |
+|---|---|---|---|
+| **#HT1** 🔴 | uploading a `hot_tools.json` = Python that runs silently at the next start | `_reload_hot_tools()` exec'd every entry, no check of who wrote the file, no log line | entries carry an HMAC (key `hot_tools.key`, written only via `/tools/add`); unsigned/tampered entries are **not run** and logged `BOOT REJECTED`; every load/add/remove is in the audit log with the code's sha256; `/files/upload` can't write into `~/local-mcp-bridge`, `%APPDATA%\agent-bridge` or Startup folders; `BRIDGE_HOT_TOOLS=0` turns it off. Honest limit: a token holder can still do anything via `/run` — the token is the boundary |
+| **#TMO1** 🟠 | `/run` "timed out after 60 s" but replied after 90 s, `ping.exe` left running | `subprocess.run(timeout)` kills only `cmd.exe`; the grandchild keeps the pipe open and `communicate()` waits for it | own process group; at the deadline the whole tree is killed (psutil + `taskkill /T /F`); output read by capped background readers; reply returns at the deadline with `killed_pids`; a background child holding the pipe no longer blocks a finished command; `/jobs/{id}/kill` kills the tree too |
+| **#X2** 🟠 | 20 MB POST with a wrong token took 18–40 s (+ RAM) and was then rejected | middleware buffered the whole body before checking the token | token checked (and lockout) **before** the body is read — 401 in ~1 ms, body never stored; JSON bodies capped at 64 MB (413), uploads streamed (4 GB cap); 422 errors no longer echo a huge input back |
+| **#FL1** 🟠 | RSS floor went 66 → 209 MB after big requests | bodies kept alive by uncollected exception cycles + allocator not returning pages; 422 echoed the 20 MB body | no unauth buffering; GC + heap trim after any request > 4 MB; measured on Linux: 10×20 MB unauth = +0 MB, 3×20 MB authed 229 → 109 MB and back to ~50 MB; `/admin/memory` (+`BRIDGE_TRACEMALLOC=1`) to check on Windows |
+| **#AUTH1** 🟡 | 40 wrong tokens → 40×401, nothing else; OpenAPI said the header is optional | no throttling; header declared as an optional parameter | 10 wrong in 10 min per IP → 429 + `Retry-After`, 60 s doubling to 15 min (also refuses the right token from that IP meanwhile); counted, not logged per request, during lockout; `/status` → `security`; dashboard red banner; token declared as a required API-key scheme; `/openapi.json` needs the token |
+| **#G1** 🟡 | `Get-Process cloud* \| Stop-Process` and `$n="cloud"+"flared"` passed the guard | substring match on the command text only | refuses (unless `force`) any kill/stop verb with an unreadable target (wildcard, `$var`, concatenation, `-f`, `iex`, base64, Get-Process/CIM pipelines, `/FI`) or with the **live PID** of the bridge, its launcher or any cloudflared; `/safe-kill` refuses wildcards and names that resolve to a protected PID. Documented as a tripwire, not a boundary |
+
+**Still true / not fixable here:** a quick tunnel's URL changes on every restart
+(use a named tunnel for a stable one); Windows can still refuse focus in rare
+cases (now reported honestly); `uiautomation` can't see apps with no
+accessibility tree (games) — use `/shot` + `/gui/click2`.

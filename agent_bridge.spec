@@ -23,6 +23,7 @@ hidden += [
     "psutil", "sqlite3", "tkinter",
     # our own modules (imported dynamically / conditionally)
     "bridge_v3", "server", "platform_win", "interaction_log", "dashboard",
+    "overlay_char",
     "anyio", "click", "h11",
 ]
 

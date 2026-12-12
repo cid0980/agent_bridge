@@ -7,3 +7,4 @@ venv/
 .idea/
 .vscode/
 audit.log
+smoke_windows_result.json

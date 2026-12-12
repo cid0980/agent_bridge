@@ -33,8 +33,14 @@ Tunnel: cloudflared tunnel --url http://127.0.0.1:8765     (named tunnel preferr
 from __future__ import annotations
 
 import asyncio
+import collections
+import gc
+import hashlib
+import hmac
 import io
+import itertools
 import json
+import logging
 import os
 import platform
 import re
@@ -42,16 +48,21 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Security, UploadFile
+from fastapi.security import APIKeyHeader
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 import server  # v1 tools — reused as plain functions
 
@@ -70,48 +81,495 @@ HOST, PORT = "127.0.0.1", 8765
 STATE_DIR = Path.home() / "local-mcp-bridge"
 STATE_DIR.mkdir(exist_ok=True)
 AUDIT_LOG = STATE_DIR / "audit.log"
+ERRORS_LOG = STATE_DIR / "errors.log"
 HOT_TOOLS_FILE = STATE_DIR / "hot_tools.json"
+
+if os.environ.get("BRIDGE_TRACEMALLOC") == "1":     # memory debugging (#FL1)
+    import tracemalloc
+    tracemalloc.start(8)
+
+# Errors/tracebacks go to this logger. Under the Windows exe the launcher's
+# root handler writes it into agent_bridge.log (#L1); standalone it goes to
+# the console and errors.log.
+log = logging.getLogger("agent-bridge.server")
 
 app = FastAPI(title="local-system-bridge v3", docs_url=None, redoc_url=None)
 
 
-async def auth(x_bridge_token: str = Header(default="")):
-    if not secrets.compare_digest(x_bridge_token, TOKEN):
+# Declared as an API-key security scheme so /openapi.json says the header is
+# REQUIRED (it used to list it as an optional parameter — #AUTH1).
+_TOKEN_HEADER = APIKeyHeader(name="x-bridge-token", auto_error=False,
+                             description="the bridge token (required on every call)")
+
+
+async def auth(x_bridge_token: str | None = Security(_TOKEN_HEADER)):
+    if not secrets.compare_digest(x_bridge_token or "", TOKEN):
         raise HTTPException(status_code=401, detail="invalid token")
 
 
 # ======================================================================
-# 🔎 AUDIT LOG — every request, with a small body snippet, appended to file
+# 🔎 AUDIT LOG — durable, on disk: ~/local-mcp-bridge/audit.log (+ .1 … .4)
+#
+#  * State-changing requests (POST/PUT/PATCH/DELETE) get a REQ line that is
+#    flushed + fsync'd BEFORE the route runs, then a RES line with status and
+#    duration. A command that hangs or crashes the bridge still leaves its REQ
+#    line behind (#LOG1) — the old log only wrote after a successful response.
+#  * 5xx and unhandled exceptions ARE logged (#L1): status, error text, and a
+#    request id that points to the full traceback in errors.log / /admin/errors.
+#  * Who: client IP (Cloudflare's cf-connecting-ip through the tunnel) + via.
+#  * Bodies up to 2000 chars, one physical line each (\r \n escaped — raw
+#    multipart bodies used to split entries across lines); uploads are logged as
+#    field=value + <file name, size>, never the file bytes.
+#  * GET query strings are logged (/files/download?path=… was invisible).
+#  * The dashboard's 2-second polls (header X-Bridge-Client: dashboard) are not
+#    logged unless they fail, so a tail of the log stays useful (#S3).
 # ======================================================================
-@app.middleware("http")
-async def _audit(request: Request, call_next):
-    body = b""
-    if request.method in ("POST", "PUT", "PATCH"):
-        body = await request.body()
-
-        async def receive():       # re-inject so the route can read it again
-            return {"type": "http.request", "body": body, "more_body": False}
-        request._receive = receive
-
-    response = await call_next(request)
+_AUDIT_LOCK = threading.Lock()
+def _env_int(name: str, default: int) -> int:
     try:
-        snippet = body[:300].decode("utf-8", "replace").replace("\n", " ") if body else ""
-        token_ok = secrets.compare_digest(request.headers.get("x-bridge-token", ""), TOKEN)
-        with AUDIT_LOG.open("a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
-                    f"{request.method} {request.url.path} -> {response.status_code} "
-                    f"auth={'ok' if token_ok else 'NO'} {snippet}\n")
+        return max(1, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
+# audit.log rotates at 10 MB and keeps 5 old files → at most ~60 MB on disk.
+_AUDIT_MAX_BYTES = _env_int("BRIDGE_AUDIT_MAX_MB", 10) * 2 ** 20
+_AUDIT_KEEP = _env_int("BRIDGE_AUDIT_KEEP", 5)
+_BODY_LOG_CHARS = 2000
+# Request size limits (#X2): JSON bodies are read into memory, uploads stream.
+_MAX_JSON_BYTES = _env_int("BRIDGE_MAX_BODY_MB", 64) * 2 ** 20
+_MAX_UPLOAD_BYTES = _env_int("BRIDGE_MAX_UPLOAD_MB", 4096) * 2 ** 20
+# Paths that work without the token. Everything else is refused BEFORE the
+# request body is read (#X2) — /openapi.json included.
+_PUBLIC_PATHS = {"/", "/ui", "/health", "/favicon.ico"}
+# agent_bridge.log (the file the launcher banner names) gets one metadata line
+# per request too — no bodies there (#LOG1).
+alog = logging.getLogger("agent-bridge.audit")
+RECENT_ERRORS: collections.deque = collections.deque(maxlen=50)
+
+
+def _ts(t: float | None = None) -> str:
+    t = time.time() if t is None else t
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}"
+
+
+def _one_line(text: str) -> str:
+    return text.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def _rotate(path: Path, max_bytes: int, keep: int) -> None:
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        oldest = path.with_name(f"{path.name}.{keep}")
+        oldest.unlink(missing_ok=True)
+        for i in range(keep - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{i}")
+            if src.exists():
+                src.replace(path.with_name(f"{path.name}.{i + 1}"))
+        path.replace(path.with_name(f"{path.name}.1"))
     except Exception:
         pass
+
+
+def _audit_write(line: str, sync: bool = False) -> None:
+    if TOKEN in line:                       # never store the token itself
+        line = line.replace(TOKEN, "<bridge-token>")
+    with _AUDIT_LOCK:
+        try:
+            _rotate(AUDIT_LOG, _AUDIT_MAX_BYTES, _AUDIT_KEEP)
+            with AUDIT_LOG.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                if sync:
+                    f.flush()
+                    os.fsync(f.fileno())
+        except Exception:
+            pass
+
+
+_MP_FIELD = re.compile(rb'Content-Disposition: form-data; name="([^"]*)"'
+                       rb'(?:; filename="([^"]*)")?\r\n(?:[^\r\n]+\r\n)*\r\n')
+
+
+# Data-at-rest (#LOG1): typed text and clipboard text are often passwords, so
+# they are stored as "<redacted N chars>"; fields whose NAME looks secret are
+# redacted on every route. Commands (/run, /shell/run, /jobs/start) are kept
+# in full — that is the record of what ran. BRIDGE_AUDIT_FULL=1 disables this.
+_REDACT_TEXT_ROUTES = {"/gui/type", "/clipboard", "/shell/type", "/gui/batch",
+                       "/ui/settext", "/ff/type"}
+_SECRET_KEY = re.compile(r"(?i)pass(word|wd|phrase)?$|secret|token|api[_-]?key|"
+                         r"authori[sz]ation|cookie|credential|private[_-]?key")
+
+
+def _redact(obj, text_too: bool):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and (
+                    _SECRET_KEY.search(str(k)) or (text_too and k in ("text", "value"))):
+                out[k] = f"<redacted {len(str(v))} chars>"
+            else:
+                out[k] = _redact(v, text_too)
+        return out
+    if isinstance(obj, list):
+        return [_redact(x, text_too) for x in obj]
+    return obj
+
+
+def _body_summary(body: bytes, ctype: str, path: str = "") -> str:
+    if not body:
+        return ""
+    if "json" in ctype and os.environ.get("BRIDGE_AUDIT_FULL") != "1":
+        try:
+            body = json.dumps(_redact(json.loads(body), path in _REDACT_TEXT_ROUTES),
+                              ensure_ascii=False).encode()
+        except Exception:
+            pass
+    if "multipart/form-data" in ctype:
+        parts = []
+        for m in _MP_FIELD.finditer(body):
+            end = body.find(b"\r\n--", m.end())
+            val = body[m.end(): end if end >= 0 else len(body)]
+            name = m.group(1).decode("utf-8", "replace")
+            if m.group(2) is not None:
+                parts.append(f'{name}=<file "{m.group(2).decode("utf-8", "replace")}" {len(val)} bytes>')
+            else:
+                parts.append(f"{name}={val[:300].decode('utf-8', 'replace')}")
+        return "multipart{" + ", ".join(parts) + "}"
+    text = body.decode("utf-8", "replace")
+    if len(text) > _BODY_LOG_CHARS:
+        text = text[:_BODY_LOG_CHARS] + f"...(+{len(text) - _BODY_LOG_CHARS} chars)"
+    return text
+
+
+def _client(request: Request) -> tuple[str, str]:
+    h = request.headers
+    ip = (h.get("cf-connecting-ip") or h.get("x-forwarded-for", "").split(",")[0].strip()
+          or (request.client.host if request.client else "?"))
+    return ip, ("tunnel" if h.get("cf-ray") else "local")
+
+
+def _where(exc: BaseException) -> str:
+    try:
+        fr = traceback.extract_tb(exc.__traceback__)[-1]
+        return f"{os.path.basename(fr.filename)}:{fr.lineno} in {fr.name}"
+    except Exception:
+        return "?"
+
+
+def _record_error(rid: str, method: str, target: str, exc: BaseException) -> None:
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    entry = {"ts": _ts(), "request_id": rid, "method": method, "path": target,
+             "error": f"{type(exc).__name__}: {exc}", "where": _where(exc), "traceback": tb}
+    RECENT_ERRORS.append(entry)
+    log.error("[%s] %s %s failed: %s\n%s", rid, method, target, entry["error"], tb)
+    try:
+        _rotate(ERRORS_LOG, 5 * 2 ** 20, 2)
+        with ERRORS_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"===== {entry['ts']} [{rid}] {method} {target}\n{tb}\n")
+    except Exception:
+        pass
+
+
+# ---------- 🔐 bad-token throttling (#AUTH1) ----------
+# 10 wrong tokens from one IP within 10 minutes → that IP gets 429 for 60 s,
+# doubling on every repeat (max 15 min). While locked, requests are counted,
+# not logged one by one — so junk can't flood real entries out of the
+# rotating audit log.
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILS: dict[str, dict] = {}
+_AUTH_MAX_FAILS = 10
+_AUTH_WINDOW = 600.0
+_AUTH_STATS = {"failed": 0, "throttled": 0, "lockouts": 0}
+
+
+def _auth_locked(ip: str) -> float:
+    """Seconds left on this IP's lockout (0 = not locked)."""
+    with _AUTH_LOCK:
+        st = _AUTH_FAILS.get(ip)
+        if st and st["until"] > time.time():
+            st["suppressed"] += 1
+            _AUTH_STATS["throttled"] += 1
+            return st["until"] - time.time()
+    return 0.0
+
+
+def _auth_failed(ip: str) -> str | None:
+    """Count one bad token. Returns a log note when this starts a lockout."""
+    now = time.time()
+    with _AUTH_LOCK:
+        _AUTH_STATS["failed"] += 1
+        if len(_AUTH_FAILS) > 5000:          # forget stale IPs
+            for k in [k for k, v in _AUTH_FAILS.items() if now - v["last"] > 3600]:
+                _AUTH_FAILS.pop(k, None)
+        st = _AUTH_FAILS.setdefault(ip, {"times": [], "until": 0.0, "level": 0,
+                                         "suppressed": 0, "last": now, "total": 0})
+        st["last"] = now
+        st["total"] += 1
+        st["times"] = [t for t in st["times"] if now - t < _AUTH_WINDOW] + [now]
+        if len(st["times"]) >= _AUTH_MAX_FAILS:
+            st["level"] += 1
+            secs = min(60 * 2 ** (st["level"] - 1), 900)
+            st["until"] = now + secs
+            st["times"] = []
+            _AUTH_STATS["lockouts"] += 1
+            return (f"{_AUTH_MAX_FAILS} wrong tokens in {int(_AUTH_WINDOW / 60)} min — "
+                    f"refusing {ip} for {secs}s (lockout #{st['level']})")
+    return None
+
+
+def _auth_ok(ip: str) -> int:
+    """A good token clears the counter; returns how many were suppressed."""
+    with _AUTH_LOCK:
+        st = _AUTH_FAILS.get(ip)
+        if not st:
+            return 0
+        n = st["suppressed"]
+        st["suppressed"] = 0
+        st["times"] = []
+        return n
+
+
+def _auth_summary() -> dict:
+    now = time.time()
+    with _AUTH_LOCK:
+        return {**_AUTH_STATS,
+                "failed_last_hour": sum(v["total"] for v in _AUTH_FAILS.values()
+                                        if now - v["last"] < 3600),
+                "ips_last_hour": sorted(k for k, v in _AUTH_FAILS.items()
+                                        if now - v["last"] < 3600)[:20],
+                "locked": {k: int(v["until"] - now) for k, v in _AUTH_FAILS.items()
+                           if v["until"] > now}}
+
+
+def _release_memory() -> None:
+    """After a big request: free the cyclic garbage that still holds the body
+    (exception tracebacks keep it alive until the next GC pass) and hand the
+    freed pages back to the OS, so RSS returns to its baseline (#FL1)."""
+    gc.collect()
+    try:
+        import ctypes
+        if _IS_WIN:
+            ctypes.cdll.ucrtbase._heapmin()
+        elif sys.platform.startswith("linux"):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+_BIG_REQUEST = 4 * 2 ** 20
+
+
+async def _read_capped(request: Request, cap: int) -> bytes | None:
+    """Read the body, giving up (None) past `cap` bytes."""
+    chunks, n = [], 0
+    async for chunk in request.stream():
+        n += len(chunk)
+        if n > cap:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@app.middleware("http")
+async def _audit(request: Request, call_next):
+    t0 = time.time()
+    rid = secrets.token_hex(3)
+    method = request.method
+    mutating = method in ("POST", "PUT", "PATCH", "DELETE")
+    path = request.url.path
+    target = path + (f"?{request.url.query}" if request.url.query else "")
+    ip, via = _client(request)
+    ctype = request.headers.get("content-type", "")
+    clen = request.headers.get("content-length")
+    public = path in _PUBLIC_PATHS
+
+    # ---- 1. throttle + token check BEFORE touching the body (#X2/#AUTH1) ----
+    if not public:
+        left = _auth_locked(ip)
+        if left:
+            return JSONResponse(status_code=429, headers={"Retry-After": str(int(left) + 1),
+                                                          "X-Request-Id": rid},
+                                content={"detail": "too many wrong tokens from this address",
+                                         "retry_after_s": int(left) + 1})
+        token_ok = secrets.compare_digest(request.headers.get("x-bridge-token", ""), TOKEN)
+        if not token_ok:
+            note = _auth_failed(ip)
+            _audit_write(f"{_ts(t0)} [{rid}] DENY {method} {target} from={ip} via={via} "
+                         f"auth=NO body={clen or 0}B(not read)")
+            alog.warning("DENY %s %s from=%s (wrong or missing token)", method, path, ip)
+            if note:
+                _audit_write(f"{_ts()} [{rid}] LOCKOUT {note}", sync=True)
+                alog.warning("LOCKOUT %s", note)
+            return JSONResponse(status_code=401, content={"detail": "invalid token"},
+                                headers={"X-Request-Id": rid})
+        suppressed = _auth_ok(ip)
+        if suppressed:
+            _audit_write(f"{_ts()} [{rid}] NOTE {suppressed} requests from {ip} were refused "
+                         f"with 429 during a lockout (not logged one by one)")
+    token_ok = not public or secrets.compare_digest(request.headers.get("x-bridge-token", ""),
+                                                    TOKEN)
+
+    # ---- 2. read JSON bodies (capped); stream multipart straight to the route ----
+    body = b""
+    multipart = "multipart/form-data" in ctype
+    if mutating:
+        cap = _MAX_UPLOAD_BYTES if multipart else _MAX_JSON_BYTES
+        try:
+            too_big = clen is not None and int(clen) > cap
+        except ValueError:
+            too_big = False
+        if not too_big and not multipart:
+            got = await _read_capped(request, cap)
+            too_big = got is None
+            body = got or b""
+            request._body = body       # Starlette replays a cached body to the route
+
+            async def receive():       # re-inject so the route can read it again
+                return {"type": "http.request", "body": body, "more_body": False}
+            request._receive = receive
+        if too_big:
+            _audit_write(f"{_ts(t0)} [{rid}] REQ {method} {target} from={ip} via={via} auth=ok "
+                         f"body={clen or '?'}B -> 413 (limit {cap // 2 ** 20} MB)", sync=True)
+            return JSONResponse(status_code=413, headers={"X-Request-Id": rid}, content={
+                "detail": f"request body over the {cap // 2 ** 20} MB limit",
+                "hint": "BRIDGE_MAX_UPLOAD_MB / BRIDGE_MAX_BODY_MB on the PC raise it"})
+
+    quiet = (method == "GET" and request.headers.get("x-bridge-client") == "dashboard")
+    who = f"from={ip} via={via} auth={'ok' if token_ok else 'NO'}"
+    summary = (f"multipart {clen or '?'}B (upload; target logged by the route)" if multipart
+               else _body_summary(body, ctype, path))
+
+    ev = _activity_start(method, path, request.query_params, body, ctype) \
+        if (token_ok and not quiet) else None
+    if mutating:
+        _audit_write(f"{_ts(t0)} [{rid}] REQ {method} {target} {who} "
+                     f"{_one_line(summary)}".rstrip(), sync=True)
+    err = ""
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    except Exception as exc:  # noqa: BLE001 — a route crashed: log it, answer with JSON
+        status = 500
+        err = f"{type(exc).__name__}: {exc}"
+        _record_error(rid, method, target, exc)
+        response = JSONResponse(status_code=500, content={
+            "detail": err, "error": type(exc).__name__, "where": _where(exc),
+            "request_id": rid,
+            "hint": "full traceback: GET /admin/errors (also in errors.log / agent_bridge.log)"})
+    if status >= 400 and not err:
+        try:      # keep the error text for the log line (bodies of 4xx/5xx are small)
+            raw = b"".join([c async for c in response.body_iterator])
+            err = raw[:400].decode("utf-8", "replace")
+            response = Response(content=raw, status_code=status, headers=dict(response.headers))
+        except Exception:
+            pass
+    ms = int((time.time() - t0) * 1000)
+    if not (quiet and status < 400):
+        if mutating:
+            line = f"{_ts()} [{rid}] RES {status} {ms}ms {method} {path}"
+        else:
+            line = f"{_ts(t0)} [{rid}] {method} {target} -> {status} {ms}ms {who}"
+        if err:
+            line += " err=" + _one_line(err)
+        _audit_write(line)
+        alog.info("%s %s -> %s %dms from=%s%s", method, path, status, ms, ip,
+                  (" err=" + _one_line(err)[:200]) if err else "")
+    if ev is not None:
+        _activity_end(ev, status)
+    response.headers["X-Request-Id"] = rid
+    try:
+        big_req = len(body) > _BIG_REQUEST or int(clen or 0) > 4 * _BIG_REQUEST
+    except ValueError:
+        big_req = False
+    if big_req:
+        body = b""
+        request._body = b""
+        await asyncio.to_thread(_release_memory)
     return response
 
 
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    """422 that says WHICH field is wrong and shows the endpoint's usage (#U2)."""
+    raw_errs = []
+    for e in exc.errors():
+        e = dict(e)
+        inp = e.get("input")
+        if isinstance(inp, (str, bytes, list, dict)) and len(inp) > 300:
+            # never echo a huge request back (a 20 MB body came back as a
+            # 20 MB error and tripled the bridge's memory — #FL1)
+            e["input"] = f"<{type(inp).__name__} of {len(inp)} items/chars — not echoed>"
+        raw_errs.append(e)
+    errs = jsonable_encoder(raw_errs)
+    problems = []
+    for e in errs:
+        loc = ".".join(str(x) for x in (e.get("loc") or [])[1:]) or "body"
+        problems.append(f"{loc}: {e.get('msg')}")
+    route = request.scope.get("route")
+    usage = (getattr(getattr(route, "endpoint", None), "__doc__", "") or "").strip()
+    return JSONResponse(status_code=422, content={"detail": errs, "problems": problems,
+                                                  "usage": usage})
+
+
 @app.get("/admin/audit", dependencies=[Depends(auth)])
-def admin_audit(lines: int = 50):
+def admin_audit(lines: int = 50, grep: str | None = None):
+    """Tail of the on-disk audit log. ?lines=200  ?grep=/run  (file keeps
+    everything; rotates at 20 MB into audit.log.1 … .4)."""
+    lines = max(1, min(int(lines), 5000))
     if not AUDIT_LOG.exists():
-        return {"lines": []}
-    return {"lines": AUDIT_LOG.read_text(encoding="utf-8", errors="replace")
-            .splitlines()[-lines:]}
+        return {"file": str(AUDIT_LOG), "lines": []}
+    size = AUDIT_LOG.stat().st_size
+    with AUDIT_LOG.open("rb") as f:
+        if not grep:
+            f.seek(max(0, size - lines * 700))
+        data = f.read().decode("utf-8", "replace")
+    rows = [r for r in data.split("\n") if r]          # \n only — \r is not a line break here
+    if grep:
+        rows = [r for r in rows if grep.lower() in r.lower()]
+    return {"file": str(AUDIT_LOG), "bytes": size, "lines": rows[-lines:]}
+
+
+@app.get("/admin/memory", dependencies=[Depends(auth)])
+def admin_memory(collect: bool = False, top: int = 15):
+    """Memory use of the bridge process (#FL1). collect=true runs the garbage
+    collector first and shows before/after. Start the bridge with
+    BRIDGE_TRACEMALLOC=1 to also get the top allocation sites."""
+    def rss():
+        try:
+            import psutil
+            mi = psutil.Process(os.getpid()).memory_info()
+            return round(mi.rss / 2 ** 20, 1), round(getattr(mi, "peak_wset", 0) / 2 ** 20, 1) or None
+        except Exception:
+            return None, None
+    before, peak = rss()
+    out: dict = {"rss_mb": before, "peak_mb": peak, "threads": threading.active_count(),
+                 "gc_counts": gc.get_count(), "shell_sessions": len(_SHELLS),
+                 "jobs": len(JOBS), "activity_events": len(ACTIVITY)}
+    if collect:
+        out["gc_freed_objects"] = gc.collect()
+        _release_memory()              # + give freed C-heap pages back to the OS
+        out["rss_mb_after_collect"] = rss()[0]
+    import tracemalloc
+    if tracemalloc.is_tracing():
+        snap = tracemalloc.take_snapshot()
+        out["tracemalloc_top"] = [f"{st.size / 2 ** 20:.2f} MB  {st.count} blocks  {st.traceback}"
+                                  for st in snap.statistics("lineno")[:max(1, min(top, 50))]]
+        out["tracemalloc_total_mb"] = round(tracemalloc.get_traced_memory()[0] / 2 ** 20, 1)
+    else:
+        out["tracemalloc"] = "off — start the bridge with BRIDGE_TRACEMALLOC=1 to see allocation sites"
+    return out
+
+
+@app.get("/admin/errors", dependencies=[Depends(auth)])
+def admin_errors(limit: int = 10):
+    """Full tracebacks of the most recent server-side errors (every 500 carries
+    a request_id that matches one of these)."""
+    items = list(RECENT_ERRORS)[-max(1, min(limit, 50)):]
+    out = {"file": str(ERRORS_LOG), "errors": items}
+    if not items and ERRORS_LOG.exists():
+        out["file_tail"] = ERRORS_LOG.read_text(encoding="utf-8", errors="replace")[-8000:]
+    return out
 
 
 # ======================================================================
@@ -140,6 +598,13 @@ except Exception as _ilexc:  # pragma: no cover
     ilog = None
 
 
+try:
+    from platform_win import norm_key as _norm_key
+except Exception:  # pragma: no cover
+    def _norm_key(k):
+        return str(k).strip().lower()
+
+
 def _fg_window() -> str:
     try:
         return winmod.foreground_title() if (_IS_WIN and winmod) else ""
@@ -148,8 +613,97 @@ def _fg_window() -> str:
 
 
 # Live "is the agent doing something right now" signal — read by the web
-# dashboard's status dot and by the floating desktop indicator.
+# dashboard and by the floating desktop character (launcher_win.py).
 LAST_ACTION = {"ts": 0.0, "action": None, "target": None}
+ACTIVITY: collections.deque = collections.deque(maxlen=300)   # recent agent actions
+BUSY = {"n": 0}                                                # requests in flight
+LAST_SHOT = {"ts": 0.0, "png": b"", "w": 0, "h": 0}            # thumbnail of the last capture
+_ACT_LOCK = threading.Lock()
+_ACT_SEQ = itertools.count(1)
+_ACT_SILENT = ("/activity", "/mem/", "/status", "/health", "/ui", "/admin/", "/shot/last",
+               "/setup/overlay", "/tools")
+
+
+def _short(text, n: int = 90) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _describe_request(method: str, path: str, qp, body: bytes, ctype: str):
+    """(kind, human text) for the activity feed, or None for plumbing calls."""
+    if path == "/" or any(path.startswith(p) for p in _ACT_SILENT):
+        return None
+    b: dict = {}
+    if body and "json" in ctype:
+        try:
+            b = json.loads(body) or {}
+            if not isinstance(b, dict):
+                b = {}
+        except Exception:
+            b = {}
+    if path in ("/run", "/shell/run", "/jobs/start"):
+        return "command", "Running: " + _short(b.get("command"))
+    if path == "/install":
+        return "command", "Installing " + _short(b.get("package"), 40)
+    if path == "/shell/type":
+        return "type", "Answering the shell"
+    if path in ("/shot", "/screenshot", "/gui/screenshot"):
+        win = b.get("window") or qp.get("window")
+        return "screenshot", f"Looking at {win}" if win else "Looking at the screen"
+    if path == "/win/shot":
+        return "screenshot", "Looking at " + _short(b.get("name") or b.get("handle") or "a window", 40)
+    if path.startswith("/gui/click") or path == "/gui/safeclick":
+        return "click", f"Clicking at ({b.get('x')}, {b.get('y')})"
+    if path == "/ui/click":
+        return "click", "Pressing “" + _short(b.get("name") or b.get("automation_id"), 40) + "”"
+    if path == "/gui/type":
+        return "type", f"Typing {len(str(b.get('text', '')))} characters"
+    if path == "/ui/settext":
+        return "type", "Filling in “" + _short(b.get("name") or b.get("automation_id"), 40) + "”"
+    if path == "/gui/keys":
+        return "keys", "Pressing " + _short(b.get("combo"), 30)
+    if path == "/gui/batch":
+        return "keys", f"Doing {len(b.get('steps') or [])} GUI steps"
+    if path.startswith("/files/upload"):
+        return "files", "Receiving a file"
+    if path.startswith("/files/download"):
+        target = b.get("path") or qp.get("path") or ""
+        return "files", "Sending " + _short(Path(str(target)).name or "a file", 50)
+    if path == "/read":
+        return "files", "Reading " + _short(Path(str(qp.get("path") or "")).name, 50)
+    if path == "/list":
+        return "files", "Looking in " + _short(qp.get("path") or "~", 50)
+    if path.startswith("/win/"):
+        return "window", _short(path[5:].capitalize() + " " + str(b.get("name") or b.get("window")
+                                                                     or b.get("target") or ""), 60)
+    if path.startswith("/ff/"):
+        return "browser", "Browser: " + path[4:]
+    if path == "/clipboard":
+        return "clipboard", "Using the clipboard"
+    return "other", f"{method} {path}"
+
+
+def _activity_start(method, path, qp, body, ctype):
+    try:
+        d = _describe_request(method, path, qp, body, ctype)
+    except Exception:
+        d = None
+    if not d:
+        return None
+    ev = {"id": next(_ACT_SEQ), "ts": time.time(), "kind": d[0], "text": d[1],
+          "status": None, "ok": None, "ms": None}
+    with _ACT_LOCK:
+        ACTIVITY.append(ev)
+        BUSY["n"] += 1
+    LAST_ACTION.update(ts=time.time(), action=d[0], target=d[1])
+    return ev
+
+
+def _activity_end(ev: dict, status: int) -> None:
+    ev.update(status=status, ok=status < 400, ms=int((time.time() - ev["ts"]) * 1000))
+    with _ACT_LOCK:
+        BUSY["n"] = max(0, BUSY["n"] - 1)
+    LAST_ACTION.update(ts=time.time())
 
 # State dir for small UI flags (overlay on/off), per OS.
 _UI_STATE_DIR = (winmod.APP_DIR if (_IS_WIN and winmod) else STATE_DIR)
@@ -173,20 +727,51 @@ def _log_action(action, before="", element=None, control_type=None,
         pass
 
 
-class Shell:
-    """A long-lived interactive shell. cwd / env / aliases persist per session."""
+def _ps_exe(kind: str = "powershell") -> str:
+    """powershell.exe (Windows PowerShell 5.1) on Windows; pwsh elsewhere or on
+    request. Override with BRIDGE_PS_EXE / BRIDGE_PWSH_EXE."""
+    if kind == "pwsh":
+        return os.environ.get("BRIDGE_PWSH_EXE") or shutil.which("pwsh") or "pwsh"
+    return os.environ.get("BRIDGE_PS_EXE") or (
+        "powershell.exe" if _IS_WIN else (shutil.which("pwsh") or "pwsh"))
 
-    def __init__(self):
+
+# Linux can opt into a PowerShell session too (BRIDGE_SHELL=pwsh) — that is
+# also how the Windows code path is exercised in tests on a Linux box.
+_SHELL_KIND = "powershell" if (_IS_WIN or os.environ.get("BRIDGE_SHELL", "").lower()
+                               in ("pwsh", "powershell")) else "bash"
+_PS_SESSION_RUN = (
+    "try {{ $__sb = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString("
+    "[Convert]::FromBase64String('{b64}'))) }} catch {{ $__sb = $null; "
+    "[Console]::Out.WriteLine('ParserError: ' + $(if ($_.Exception.InnerException) "
+    "{{ $_.Exception.InnerException.Message }} else {{ $_.Exception.Message }})) }}; "
+    "if ($__sb) {{ . $__sb }}")
+_STALE_MARK = re.compile(re.escape(_SHELL_MARKER) + r"\d*\r?\n?")
+
+
+class Shell:
+    """A long-lived interactive shell. cwd / env / aliases persist per session.
+
+    bash: the prompt (PS1) is the end-of-output marker.
+    PowerShell (#SH1): powershell -Command - reads commands from stdin and
+    NEVER calls the prompt() function, so the old prompt-marker never appeared
+    and every /shell call timed out in the constructor -> 500. Each command is
+    now followed by an explicit, numbered sentinel line instead."""
+
+    def __init__(self, kind: str | None = None):
         import pexpect
-        if _IS_WIN:
-            # PowerShell: set the prompt to the marker via a prompt function.
+        self.kind = kind or _SHELL_KIND
+        self.lock = threading.Lock()
+        self._n = 0
+        if self.kind == "powershell":
             from pexpect.popen_spawn import PopenSpawn
             self.sh = PopenSpawn(
-                "powershell.exe -NoLogo -NoProfile -NoExit -Command -",
-                encoding="utf-8", timeout=30)
+                [_ps_exe(), "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"],
+                encoding="utf-8", codec_errors="replace", timeout=30, cwd=str(Path.home()))
             self.sh.sendline(
-                f"function prompt {{ '{_SHELL_MARKER}' }}; "
-                "$ProgressPreference='SilentlyContinue'")
+                "$ProgressPreference='SilentlyContinue'; "
+                "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}")
+            self._ps_sync(timeout=25)
         else:
             self.sh = pexpect.spawn(
                 "/bin/bash", ["--norc", "-i"], encoding="utf-8", timeout=30,
@@ -194,41 +779,90 @@ class Shell:
             self.sh.sendline(
                 f'export PS1="{_SHELL_MARKER}"; unset PROMPT_COMMAND; '
                 "bind 'set enable-bracketed-paste off' 2>/dev/null")
-        self.lock = threading.Lock()
-        self.sh.expect(_SHELL_MARKER)                     # echoed setup line
-        self.sh.expect(_SHELL_MARKER, timeout=10)         # fresh prompt
+            self.sh.expect(_SHELL_MARKER)                     # echoed setup line
+            self.sh.expect(_SHELL_MARKER, timeout=10)         # fresh prompt
         self.sh.before = ""
 
+    def _ps_sync(self, timeout: float) -> str:
+        """Send a numbered sentinel and wait for it; return what came before.
+        The blank line first closes any multi-line statement (a -Command -
+        quirk); numbering means a late sentinel from a timed-out command can
+        never be mistaken for this one."""
+        self._n += 1
+        tag = f"{_SHELL_MARKER}{self._n}"
+        half = len(tag) // 2
+        self.sh.sendline("")
+        self.sh.sendline(f"[Console]::Out.WriteLine('{tag[:half]}' + '{tag[half:]}')")
+        self.sh.expect(re.escape(tag) + r"\r?\n", timeout=timeout)
+        return self.sh.before or ""
+
     def alive(self) -> bool:
+        # PopenSpawn (Windows) has no isalive() — the old check always raised,
+        # returned False, and a NEW shell was started for every single call,
+        # so nothing (cwd, variables) ever persisted.
         try:
-            return self.sh.isalive()
+            if hasattr(self.sh, "isalive"):
+                return self.sh.isalive()
+            return self.sh.proc.poll() is None
         except Exception:
             return False
 
+    def close(self) -> None:
+        try:
+            if hasattr(self.sh, "proc"):
+                self.sh.proc.kill()
+            else:
+                self.sh.close(force=True)
+        except Exception:
+            pass
+
     @staticmethod
     def _clean(text: str) -> str:
-        return _ANSI.sub("", text).replace("\r\n", "\n").rstrip("\n")
+        text = _STALE_MARK.sub("", _ANSI.sub("", text or "")).replace("\ufeff", "")
+        return text.replace("\r\n", "\n").strip("\n")
+
+    def _timeout_msg(self) -> str:
+        partial = self._clean(self.sh.before or "")
+        msg = ("Error: no prompt within the timeout — command may be "
+               "running or waiting for input. Use /shell/drain, /shell/type"
+               + (", or restart the session with /shell/type \"\\x03\"."
+                  if self.kind == "powershell" else ", or \\x03 (Ctrl+C)."))
+        return msg + (f"\nPartial output:\n{partial}" if partial else "")
 
     def run(self, command: str, timeout: int = 30) -> str:
         with self.lock:
-            self.sh.timeout = max(1, min(timeout, 600))
+            t = max(1, min(timeout, 600))
+            if self.kind == "powershell":
+                # The command travels base64-encoded and is parsed as ONE block:
+                # a syntax error (e.g. an unclosed bracket) becomes an error
+                # message instead of PowerShell waiting for more input and
+                # swallowing the sentinel; multi-line text and non-ASCII
+                # characters survive the stdin pipe unchanged. Dot-sourcing
+                # keeps cwd/variables in the session.
+                import base64 as _b64
+                enc = _b64.b64encode(command.encode("utf-8")).decode("ascii")
+                self.sh.sendline(_PS_SESSION_RUN.format(b64=enc))
+                try:
+                    return self._clean(self._ps_sync(t))
+                except Exception:
+                    return self._timeout_msg()
+            self.sh.timeout = t
             self.sh.sendline(command)
             try:
                 self.sh.expect(_SHELL_MARKER)
             except Exception:
-                partial = self._clean(self.sh.before or "")
-                msg = ("Error: no prompt within the timeout — command may be "
-                       "running or waiting for input. Use /shell/drain, "
-                       "/shell/type, or \\x03 (Ctrl+C).")
-                return msg + (f"\nPartial output:\n{partial}" if partial else "")
+                return self._timeout_msg()
             return self._clean(self.sh.before)
 
     def type(self, text: str, wait: bool = False, timeout: int = 15) -> str:
         with self.lock:
             self.sh.send(text)
             if wait:
-                self.sh.timeout = max(1, min(timeout, 600))
                 try:
+                    if self.kind == "powershell":
+                        self.sh.sendline("")
+                        return self._clean(self._ps_sync(max(1, min(timeout, 600))))
+                    self.sh.timeout = max(1, min(timeout, 600))
                     self.sh.expect(_SHELL_MARKER)
                     return self._clean(self.sh.before)
                 except Exception:
@@ -254,7 +888,11 @@ def get_shell(session: str = "main") -> Shell:
     with _SHELLS_LOCK:
         sh = _SHELLS.get(session)
         if sh is None or not sh.alive():
-            sh = Shell()
+            try:
+                sh = Shell()
+            except Exception as exc:
+                raise HTTPException(500, f"could not start the {_SHELL_KIND} shell "
+                                         f"session {session!r}: {type(exc).__name__}: {exc}")
             _SHELLS[session] = sh
         return sh
 
@@ -293,8 +931,16 @@ def shell_run(body: ShellRun):
 
 @app.post("/shell/type", dependencies=[Depends(auth)])
 def shell_type(body: ShellType):
-    return {"session": body.session,
-            "output": get_shell(body.session).type(body.text, body.wait)}
+    sh = get_shell(body.session)
+    if body.text == "\x03" and sh.kind == "powershell":
+        # Ctrl+C cannot travel through a pipe to PowerShell — restart instead.
+        with _SHELLS_LOCK:
+            sh.close()
+            _SHELLS.pop(body.session, None)
+        return {"session": body.session, "restarted": True,
+                "output": "Ctrl+C can't be delivered to PowerShell through a pipe, so the "
+                          "session was restarted (cwd and variables are reset)."}
+    return {"session": body.session, "output": sh.type(body.text, body.wait)}
 
 
 @app.get("/shell/drain", dependencies=[Depends(auth)])
@@ -315,10 +961,228 @@ JOBS_DIR.mkdir(exist_ok=True)
 JOBS: dict[str, dict] = {}
 
 
+# One-shot commands. shell: "default" = cmd.exe on Windows (/bin/sh elsewhere)
+# — the historical behaviour; "powershell" (or "pwsh") runs the command as a
+# real PowerShell script: no cmd.exe layer, no quoting games, no 8191-char
+# command-line wall (#D1/#LS1). The script travels in a temp file and is read
+# by a short fixed runner, so ANY text works and exit codes are real.
+_PS_RUNNER = (
+    "$ProgressPreference='SilentlyContinue'; "
+    "try {{ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false }} catch {{}}; "
+    "$__c = [IO.File]::ReadAllText('{path}', [Text.Encoding]::UTF8); "
+    "try {{ $__sb = [ScriptBlock]::Create($__c) }} "
+    "catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 2 }}; "
+    "$__e = $Error.Count; $global:LASTEXITCODE = 0; "
+    "try {{ . $__sb }} catch {{ [Console]::Error.WriteLine(($_ | Out-String).Trim()); exit 1 }}; "
+    "if ($global:LASTEXITCODE) {{ exit $global:LASTEXITCODE }}; "
+    "if ($Error.Count -gt $__e) {{ exit 1 }}; exit 0")
+_SHELLS_ALLOWED = "default | cmd | powershell | pwsh | sh | bash"
+
+
+def _shell_argv(command: str, shell: str | None, script_dir: Path, tag: str):
+    """-> (argv-or-string, use_shell, shell_name, script_path_or_None)"""
+    sh = (shell or "default").strip().lower()
+    if sh in ("powershell", "ps", "ps1", "pwsh"):
+        kind = "pwsh" if sh == "pwsh" else "powershell"
+        script = script_dir / f"bridge_{tag}.ps1.txt"
+        script.write_text(command, encoding="utf-8")
+        runner = _PS_RUNNER.format(path=str(script).replace("'", "''"))
+        return ([_ps_exe(kind), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", runner],
+                False, kind, script)
+    if sh in ("default", "", "cmd", "sh"):
+        if sh == "cmd" and not _IS_WIN:
+            raise HTTPException(400, "shell=cmd exists only on Windows (use sh or bash)")
+        if sh == "sh" and _IS_WIN:
+            raise HTTPException(400, "shell=sh does not exist on Windows (use cmd or powershell)")
+        return command, True, ("cmd" if _IS_WIN else "sh"), None
+    if sh == "bash":
+        if _IS_WIN:
+            raise HTTPException(400, "shell=bash is not available on Windows (use cmd or powershell)")
+        return ["bash", "-c", command], False, "bash", None
+    raise HTTPException(400, f"shell must be one of: {_SHELLS_ALLOWED}")
+
+
+def _decode_out(data: bytes | None) -> str:
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if _IS_WIN:      # cmd.exe tools print in the OEM code page
+            try:
+                import ctypes
+                return data.decode(f"cp{ctypes.windll.kernel32.GetOEMCP()}", "replace")
+            except Exception:
+                pass
+        return data.decode("utf-8", "replace")
+
+
+def _unclixml(err: str) -> str:
+    """Windows PowerShell sometimes serialises its error stream as CLIXML when
+    stderr is a pipe. Turn that back into readable text."""
+    if not err.lstrip().startswith("#< CLIXML"):
+        return err
+    import html
+    parts = re.findall(r'<S S="Error">(.*?)</S>', err, flags=re.S)
+    text = "".join(parts) if parts else re.sub(r"<[^>]+>", "", err.split("\n", 1)[-1])
+    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text)
+    return html.unescape(text).strip()
+
+
+_FIELD_CAP = 200_000
+
+
+def _kill_tree(proc: subprocess.Popen) -> list[int]:
+    """Kill a process AND everything it started (#TMO1). Killing only the
+    direct child (cmd.exe / sh) left ping.exe & co. running and holding the
+    output pipe, so the reply waited for them anyway."""
+    killed: list[int] = []
+    try:
+        import psutil
+        try:
+            parent = psutil.Process(proc.pid)
+            family = parent.children(recursive=True) + [parent]
+        except psutil.NoSuchProcess:
+            family = []
+        for p in family:
+            try:
+                p.kill()
+                killed.append(p.pid)
+            except Exception:
+                pass
+    except ImportError:
+        pass
+    if _IS_WIN:
+        try:            # also catches children psutil missed (belt and braces)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15)
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)   # we started it as a session leader
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    return killed
+
+
+class _Drain(threading.Thread):
+    """Reads one output pipe in the background, keeping at most `cap` bytes
+    (the rest is counted and dropped, so a chatty command can't eat RAM —
+    #FL1). Daemon: if a detached process still holds the pipe we return
+    without it; the thread ends when that process does."""
+
+    def __init__(self, f, cap: int):
+        super().__init__(daemon=True)
+        self.f, self.cap, self.buf, self.dropped = f, cap, bytearray(), 0
+
+    def run(self):
+        try:
+            read = getattr(self.f, "read1", None) or self.f.read
+            while True:
+                chunk = read(65536)
+                if not chunk:
+                    break
+                room = self.cap - len(self.buf)
+                if room > 0:
+                    self.buf += chunk[:room]
+                self.dropped += max(0, len(chunk) - max(room, 0))
+        except Exception:
+            pass
+        finally:
+            try:
+                self.f.close()
+            except Exception:
+                pass
+
+    def data(self) -> bytes:
+        return bytes(self.buf)
+
+
+def _popen_group_kwargs() -> dict:
+    """Start the command in its own process group so the WHOLE tree can be
+    killed on timeout."""
+    if _IS_WIN:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _run_structured(command: str, cwd: str | None, shell: str | None, timeout: int) -> dict:
+    workdir = Path(cwd).expanduser() if cwd else Path.home()
+    if not workdir.exists():
+        msg = f"Error: working directory not found -> {workdir}"
+        return {"result": msg, "ok": False, "exit_code": None, "stdout": "", "stderr": msg}
+    timeout = max(1, min(int(timeout or 60), 600))
+    argv, use_shell, kind, script = _shell_argv(command, shell, Path(tempfile.gettempdir()),
+                                                secrets.token_hex(4))
+    t0 = time.time()
+    timed_out = False
+    killed: list[int] = []
+    held = False
+    dropped = 0
+    try:
+        proc = subprocess.Popen(argv, shell=use_shell, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                cwd=str(workdir), **_popen_group_kwargs())
+        d_out, d_err = _Drain(proc.stdout, _FIELD_CAP * 4), _Drain(proc.stderr, _FIELD_CAP * 4)
+        d_out.start()
+        d_err.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out, rc = True, None
+            killed = _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        # The command is done (or killed). If something it started in the
+        # background still holds the pipe, don't wait for it (#TMO1).
+        d_out.join(3)
+        d_err.join(3)
+        held = d_out.is_alive() or d_err.is_alive()
+        out, err = _decode_out(d_out.data()), _decode_out(d_err.data())
+        dropped = d_out.dropped + d_err.dropped
+    except OSError as e:          # not found, command line too long (E2BIG / 8191 chars), ...
+        hint = (" — for long scripts use \"shell\": \"powershell\" (sent as a file, no length "
+                "limit) or upload a script and run it" if getattr(e, "errno", None) == 7
+                or getattr(e, "winerror", None) == 206 else "")
+        out, err, rc = "", f"could not start {kind}: {e}{hint}", None
+    finally:
+        if script:
+            try:
+                script.unlink()
+            except Exception:
+                pass
+    if kind in ("powershell", "pwsh"):
+        err = _unclixml(err)
+    legacy = (f"STDOUT:\n{out}\n" if out else "") + (f"STDERR:\n{err}\n" if err else "")
+    legacy += (f"Error: command timed out after {timeout}s" if timed_out
+               else f"(exit code: {rc})")
+    truncated = len(out) > _FIELD_CAP or len(err) > _FIELD_CAP or dropped > 0
+    res = {"result": server._truncate(legacy), "ok": rc == 0, "exit_code": rc,
+           "stdout": out[:_FIELD_CAP], "stderr": err[:_FIELD_CAP], "shell": kind,
+           "timed_out": timed_out, "truncated": truncated,
+           "ms": int((time.time() - t0) * 1000)}
+    if timed_out:
+        res["killed_pids"] = killed
+        res["note"] = (f"timed out after {timeout}s — the command and everything it started "
+                       f"were killed. Use /jobs/start for long work.")
+    elif held:
+        res["note"] = ("the command finished, but something it started is still running in the "
+                       "background and holding its output; returned without waiting for it")
+    return res
+
+
 class JobStart(BaseModel):
     command: str
     cwd: str | None = None
     force: bool = False     # bypass the bridge/tunnel self-kill guard (#S6)
+    shell: str = "default"  # default (cmd/sh) | powershell | pwsh | bash
 
 
 def _job_view(jid: str, job: dict) -> dict:
@@ -336,10 +1200,12 @@ def jobs_start(body: JobStart):
     if not cwd.exists():
         raise HTTPException(400, f"cwd not found: {cwd}")
     jid = uuid.uuid4().hex[:8]
-    log = open(JOBS_DIR / f"{jid}.log", "w", buffering=1, encoding="utf-8", errors="replace")
-    proc = subprocess.Popen(body.command, shell=True, stdout=log, stderr=subprocess.STDOUT,
-                            cwd=str(cwd), text=True, start_new_session=not _IS_WIN)
-    JOBS[jid] = {"proc": proc, "log": log, "cmd": body.command,
+    argv, use_shell, kind, _script = _shell_argv(body.command, body.shell, JOBS_DIR, jid)
+    joblog = open(JOBS_DIR / f"{jid}.log", "w", buffering=1, encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(argv, shell=use_shell, stdout=joblog, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, cwd=str(cwd), text=True,
+                            **_popen_group_kwargs())
+    JOBS[jid] = {"proc": proc, "log": joblog, "cmd": body.command, "shell": kind,
                  "started": time.strftime("%H:%M:%S")}
     return {"job_id": jid, "hint": f"poll GET /jobs/{jid}?offset=0"}
 
@@ -374,11 +1240,12 @@ def jobs_kill(jid: str):
     if not job:
         raise HTTPException(404, "unknown job_id")
     try:
-        if _IS_WIN:
-            job["proc"].kill()
-        else:
-            os.killpg(os.getpgid(job["proc"].pid), signal.SIGKILL)
-        return {"killed": jid}
+        pids = _kill_tree(job["proc"])          # the whole tree, not just cmd.exe (#TMO1)
+        try:
+            job["proc"].wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return {"killed": jid, "pids": pids, "running": job["proc"].poll() is None}
     except Exception as exc:
         return {"killed": False, "detail": str(exc)}
 
@@ -388,22 +1255,124 @@ def jobs_kill(jid: str):
 # ======================================================================
 @app.get("/files/download", dependencies=[Depends(auth)])
 def files_download(path: str):
+    """GET /files/download?path=<url-encoded>  (or POST {"path": "..."})."""
     p = Path(path).expanduser()
     if not p.exists() or not p.is_file():
         raise HTTPException(404, f"file not found: {p}")
     return FileResponse(p, filename=p.name)
 
 
+class DownloadBody(BaseModel):
+    path: str
+
+
+@app.post("/files/download", dependencies=[Depends(auth)])
+def files_download_post(body: DownloadBody):
+    """Same as GET, for clients that send JSON (#DL1)."""
+    return files_download(body.path)
+
+
+def _write_roots() -> list[str] | None:
+    """Folders /files/upload may write into (#SEC1). Default: your user folder
+    and the temp folder — which blocks C:\\Windows, Program Files and other
+    users' folders even when the bridge runs elevated. Override with
+    BRIDGE_WRITE_ROOTS (os.pathsep-separated list; "*" = anywhere)."""
+    raw = os.environ.get("BRIDGE_WRITE_ROOTS", "").strip()
+    if raw == "*":
+        return None
+    roots = [x for x in raw.split(os.pathsep) if x.strip()] if raw else \
+        [str(Path.home()), tempfile.gettempdir()]
+    return [os.path.normcase(str(Path(r).expanduser().resolve())) for r in roots]
+
+
+def _protected_dirs() -> list[str]:
+    """Folders /files/upload never writes into, whatever BRIDGE_WRITE_ROOTS says:
+    the bridge's own state (audit log, hot_tools.json), the launcher's config
+    (token, tunnel files) and the Windows Startup folders (#HT1)."""
+    dirs = [STATE_DIR]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        dirs += [Path(appdata) / "agent-bridge",
+                 Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"]
+    progdata = os.environ.get("PROGRAMDATA")
+    if progdata:
+        dirs.append(Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "StartUp")
+    out = []
+    for d in dirs:
+        try:
+            out.append(os.path.normcase(str(Path(d).resolve())))
+        except Exception:
+            pass
+    return out
+
+
+def _inside(cand: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([cand, root]) == root
+    except ValueError:                      # different drive
+        return False
+
+
+def _check_write(dest: Path) -> Path:
+    real = dest.expanduser().resolve()      # defeats ../ and symlink tricks
+    cand0 = os.path.normcase(str(real))
+    for d in _protected_dirs():
+        if _inside(cand0, d):
+            raise HTTPException(403, {"why": f"refusing to write into the bridge's own / startup "
+                                             f"folder: {real}",
+                                      "hint": "uploads can't change the bridge's state, "
+                                              "hot tools, token or autostart (#HT1)"})
+    roots = _write_roots()
+    if roots is None:
+        return real
+    cand = os.path.normcase(str(real))
+    for r in roots:
+        try:
+            if os.path.commonpath([cand, r]) == r:
+                return real
+        except ValueError:                  # different drive
+            continue
+    raise HTTPException(403, {"why": f"refusing to write outside the allowed folders: {real}",
+                              "allowed": roots,
+                              "hint": "set BRIDGE_WRITE_ROOTS (or '*') on the PC to change this"})
+
+
 @app.post("/files/upload", dependencies=[Depends(auth)])
-async def files_upload(path: str = Form(...), file: UploadFile = File(...)):
-    dest = Path(path).expanduser()
+async def files_upload(file: UploadFile = File(...), path: str | None = Form(None),
+                       overwrite: bool = Form(False), allow_overwrite: bool = Form(False)):
+    """multipart/form-data: file=@local.bin (required), path=<dest file or
+    folder> (optional; default ~/Downloads/<file name>), overwrite=true to
+    replace an existing file. Writes only inside your user folder / temp
+    unless BRIDGE_WRITE_ROOTS says otherwise (#D2/#SEC1)."""
+    name = Path(file.filename or "upload.bin").name or "upload.bin"
+    if not path:
+        dest = Path.home() / "Downloads" / name
+    else:
+        dest = Path(path).expanduser()
+        if path.endswith(("/", "\\")) or dest.is_dir():
+            dest = dest / name
+    _audit_write(f"{_ts()} [upload] request: file \"{name}\" -> {dest}"
+                 f"{' (overwrite=true)' if (overwrite or allow_overwrite) else ''}", sync=True)
+    dest = _check_write(dest)
+    existed = dest.exists()
+    if existed and dest.is_dir():
+        raise HTTPException(400, f"{dest} is a folder — give a file path or end path with /")
+    if existed and not (overwrite or allow_overwrite):
+        raise HTTPException(409, f"{dest} already exists — send overwrite=true to replace it")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.name}.part-{secrets.token_hex(3)}")
     size = 0
-    with open(dest, "wb") as f:
-        while chunk := await file.read(1024 * 1024):
-            f.write(chunk)
-            size += len(chunk)
-    return {"saved_to": str(dest), "bytes": size}
+    try:
+        with open(tmp, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                f.write(chunk)
+                size += len(chunk)
+        os.replace(tmp, dest)               # never leaves a half-written file behind
+    finally:
+        tmp.unlink(missing_ok=True)
+    _audit_write(f"{_ts()} [upload] wrote {dest} ({size} bytes, from file \"{name}\""
+                 f"{', replaced existing' if existed else ''})", sync=True)
+    return {"saved_to": str(dest), "bytes": size, "overwrote": existed}
 
 
 # ======================================================================
@@ -527,17 +1496,52 @@ class ShotOpts(BaseModel):
     quality: int = 75               # jpg quality
     max_width: int | None = None    # downscale to this width
     scale: float = 1.0              # region coord multiplier (HiDPI)
+    window: str | None = None       # Windows: crop to this window (title substring) (#SHOT1)
+    handle: int | None = None       # Windows: …or to this window handle
+    focus: bool = False             # bring that window to the front first
+
+
+def _remember_shot(blob: bytes) -> None:
+    """Keep a small thumbnail of the latest capture for the dashboard and the
+    desktop character ('she looks at what the agent sees')."""
+    Image = _img_mod()
+    if Image is None:
+        return
+    try:
+        im = Image.open(io.BytesIO(blob)).convert("RGB")
+        im.thumbnail((360, 240))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        LAST_SHOT.update(ts=time.time(), png=buf.getvalue(), w=im.width, h=im.height)
+    except Exception:
+        pass
 
 
 def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
     """Screenshot → (bytes, mime, meta). Crop/resize/re-encode when asked."""
     o = opts or ShotOpts()
+    win_crop = bool(o.window or o.handle)
+    meta: dict = {}
+    if win_crop:
+        if not (_IS_WIN and winmod):
+            raise HTTPException(400, 'window=/handle= cropping is Windows-only; use region="x,y,w,h"')
+        if o.focus:
+            f = winmod.focus_window(name=o.window, handle=o.handle)
+            meta["focused"] = bool(f.get("ok"))
+            if not f.get("ok"):
+                meta["focus_warning"] = f.get("why")
+            time.sleep(0.15)
     dest = Path(tempfile.gettempdir()) / f"shot_{int(time.time() * 1000)}.png"
     _do_screenshot(dest)
     raw = dest.read_bytes()
-    meta: dict = {"captured_bytes": len(raw)}
-    want_more = bool(o.region or o.max_width or o.format.lower() in ("jpg", "jpeg"))
+    try:
+        dest.unlink()
+    except Exception:
+        pass
+    meta["captured_bytes"] = len(raw)
+    want_more = bool(o.region or o.max_width or win_crop or o.format.lower() in ("jpg", "jpeg"))
     if not want_more:
+        _remember_shot(raw)
         return raw, "image/png", meta
     Image = _img_mod()
     if Image is None:
@@ -546,6 +1550,19 @@ def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
     import io as _io
     img = Image.open(_io.BytesIO(raw)).convert("RGB")
     meta["w"], meta["h"] = img.size
+    if win_crop:
+        # rect AFTER the capture: mss has made the process DPI-aware by now, so
+        # window coordinates and screenshot pixels are the same units.
+        found = winmod.window_rect(name=o.window, handle=o.handle)
+        if not found:
+            raise HTTPException(404, f"no window matching {o.window or o.handle!r} (GET /win/list)")
+        hwnd, (l, t, r, b) = found
+        ox, oy = winmod.virtual_origin()
+        box = (max(0, l - ox), max(0, t - oy), min(img.width, r - ox), min(img.height, b - oy))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise HTTPException(409, "that window is off-screen or minimized — restore it first")
+        img = img.crop(box)
+        meta.update(window_handle=hwnd, window_rect=[l, t, r, b])
     if o.region:
         try:
             vals = [float(v) for v in o.region.replace(" ", "").split(",")]
@@ -570,15 +1587,18 @@ def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
         mime = "image/png"
     blob = buf.getvalue()
     meta["sent_bytes"] = len(blob)
+    _remember_shot(blob)
     return blob, mime, meta
 
 
 @app.get("/screenshot", dependencies=[Depends(auth)])
 @app.get("/gui/screenshot", dependencies=[Depends(auth)])
 def screenshot(region: str | None = None, format: str = "png",
-               quality: int = 75, max_width: int | None = None, scale: float = 1.0):
+               quality: int = 75, max_width: int | None = None, scale: float = 1.0,
+               window: str | None = None, handle: int | None = None, focus: bool = False):
     blob, mime, _ = _capture(ShotOpts(region=region, format=format, quality=quality,
-                                      max_width=max_width, scale=scale))
+                                      max_width=max_width, scale=scale, window=window,
+                                      handle=handle, focus=focus))
     dest = Path(tempfile.gettempdir()) / f"out_{int(time.time() * 1000)}"
     dest = dest.with_suffix(".jpg" if mime == "image/jpeg" else ".png")
     dest.write_bytes(blob)
@@ -636,7 +1656,8 @@ def _p_move(x: int, y: int) -> dict:
 def _p_type(text: str) -> dict:
     before = _fg_window()
     if _IS_WIN and winmod:
-        r = winmod.type_text(text)
+        fg = winmod.foreground_info()
+        r = _with_target(winmod.type_text(text), fg)
     else:
         _ydo("type", "--", text)
         r = {"typed": len(text)}
@@ -672,6 +1693,33 @@ def _p_burst_click(x: int, y: int) -> dict:
 
 class GuiKeys(BaseModel):
     combo: str    # e.g. "ctrl+shift+t", "alt+f4", "f5", "esc"
+    window: str | None = None   # Windows: focus+verify this window first (#U3)
+    handle: int | None = None
+
+
+def _pin_window(window, handle) -> dict | None:
+    """Focus the requested window and VERIFY it before any key goes out. If
+    Windows refuses, nothing is sent — 409 instead of typing into the wrong app."""
+    if not window and not handle:
+        return None
+    if not (_IS_WIN and winmod):
+        raise HTTPException(400, "window/handle pinning is Windows-only")
+    r = winmod.focus_window(name=window, handle=handle)
+    if not r.get("ok"):
+        raise HTTPException(409, {"why": "could not focus the target window — nothing was sent",
+                                  **r})
+    return r
+
+
+def _with_target(r: dict, before: dict | None) -> dict:
+    """Attach which window actually received the input (#U3)."""
+    if _IS_WIN and winmod:
+        after = winmod.foreground_info()
+        r["target_window"] = before or after
+        if before and after and before.get("handle") != after.get("handle"):
+            r["warning"] = ("the foreground window changed while sending: now "
+                            f"{after.get('title')!r} — some input may have gone there")
+    return r
 
 
 class GuiXY(BaseModel):
@@ -689,6 +1737,12 @@ _KEYCODES = {
         [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44])},
     **{str(d): k for d, k in enumerate([11, 2, 3, 4, 5, 6, 7, 8, 9, 10])},  # 0..9
     **{f"f{i}": (58 + i if i <= 10 else 86 + (i - 10)) for i in range(1, 13)},  # f1=59..f10=68, f11=87, f12=88
+    # v3.4 (#K1): browser keys + punctuation/locks, same names as Windows
+    "browserback": 158, "browserforward": 159, "browserrefresh": 173, "browserhome": 172,
+    "capslock": 58, "printscreen": 99, "pause": 119, "menu": 127, "numlock": 69,
+    "scrolllock": 70, "comma": 51, "period": 52, "slash": 53, "semicolon": 39,
+    "quote": 40, "bracketleft": 26, "bracketright": 27, "backslash": 43, "backquote": 41,
+    "volumeup": 115, "volumedown": 114, "volumemute": 113,
 }
 _MODS = {"ctrl": 29, "alt": 56, "shift": 42, "super": 125, "meta": 125}
 
@@ -703,10 +1757,16 @@ def _send_keycodes(codes: list[int], hold_s: float = 0.08) -> None:
 
 @app.post("/gui/keys", dependencies=[Depends(auth)])
 def gui_keys(body: GuiKeys):
+    """{"combo": "ctrl+w"} — optional "window": "Notepad" / "handle": N focuses
+    and verifies that window first (nothing is sent if Windows refuses).
+    Aliases: escape, return, del, pgup/pgdn; browser keys: browserback,
+    browserforward, browserrefresh. The reply names the window that received it."""
+    pinned = _pin_window(body.window, body.handle)
     try:
-        return _key_combo(body.combo)
+        r = _key_combo(body.combo)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    return r | ({"focused": pinned} if pinned else {})
 
 
 @app.post("/gui/rawkeys", dependencies=[Depends(auth)])
@@ -744,6 +1804,8 @@ def gui_safeclick(body: GuiXY):
 
 class GuiType(BaseModel):
     text: str
+    window: str | None = None   # Windows: focus+verify this window first (#F2/#U3)
+    handle: int | None = None
 
 
 class GuiClick(BaseModel):
@@ -753,7 +1815,10 @@ class GuiClick(BaseModel):
 
 @app.post("/gui/type", dependencies=[Depends(auth)])
 def gui_type(body: GuiType):
-    return _p_type(body.text)
+    """{"text": "..."} — add "window": "Notepad" (or "handle") to focus and
+    verify the target first; the reply's target_window says where it went."""
+    pinned = _pin_window(body.window, body.handle)
+    return _p_type(body.text) | ({"focused": pinned} if pinned else {})
 
 
 @app.post("/gui/click", dependencies=[Depends(auth)])
@@ -815,10 +1880,11 @@ def _safe_click(x: int, y: int) -> dict:
 def _key_combo(combo: str) -> dict:
     before = _fg_window()
     if _IS_WIN and winmod:
-        r = winmod.key_combo(combo)   # raises ValueError on an unknown key
+        fg = winmod.foreground_info()
+        r = _with_target(winmod.key_combo(combo), fg)   # raises ValueError on an unknown key
         _log_action("key", before, detail={"combo": combo}, succeeded=True)
         return r
-    parts = [k.strip().lower() for k in combo.split("+") if k.strip()]
+    parts = [_norm_key(k) for k in combo.split("+") if k.strip()]
     mods, keys = [], []
     for k in parts:
         if k in _MODS:
@@ -872,6 +1938,7 @@ def gui_batch(body: dict):
                 else:
                     r = _p_burst_click(x, y)
             elif op in ("key", "keys"):
+                _pin_window(st.get("window"), st.get("handle"))
                 r = _key_combo(str(st["combo"]))
             elif op == "rawkeys":
                 if _IS_WIN:
@@ -882,7 +1949,10 @@ def gui_batch(body: dict):
                 _ydo("key", *codes)
                 r = {"sent": codes}
             elif op == "type":
+                _pin_window(st.get("window"), st.get("handle"))
                 r = _p_type(str(st.get("text", "")))
+            elif op == "focus":
+                r = _pin_window(st.get("window") or st.get("name"), st.get("handle")) or {}
             elif op == "sleep":
                 s = float(st.get("s", 0.4))
                 time.sleep(max(0.0, min(s, 30.0)))
@@ -895,7 +1965,7 @@ def gui_batch(body: dict):
                 import base64 as _b64
                 r = {"bytes": len(blob), "mime": mime, "b64": _b64.b64encode(blob).decode(), **meta}
             else:
-                raise ValueError(f"unknown op {op!r} (move|click|key|rawkeys|type|sleep|scroll|shot)")
+                raise ValueError(f"unknown op {op!r} (move|click|key|rawkeys|type|focus|sleep|scroll|shot)")
             out.append({"i": i, "op": op, "ok": True, "ms": int((time.time() - t) * 1000), **r})
         except Exception as e:
             out.append({"i": i, "op": op, "ok": False, "ms": int((time.time() - t) * 1000),
@@ -1117,59 +2187,128 @@ def _require_uia():
                                  "or /shot + /gui/click.")
 
 
+# Request bodies for /ui/* and /win/* are validated (#U2): an unknown key is a
+# 422 that names it, instead of being silently dropped while the call quietly
+# acts on whatever window happens to be in front. Common spellings of the
+# window scope (window / title / title_contains) are all accepted.
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+_WIN_KEYS = AliasChoices("window", "title", "title_contains")
+
+
+class UiElementsBody(_Strict):
+    window: str | None = Field(None, validation_alias=_WIN_KEYS)
+    handle: int | None = None
+    max_elements: int = 200
+    clickable_only: bool = False
+
+
+class UiClickBody(_Strict):
+    name: str | None = None
+    automation_id: str | None = None
+    control_type: str | None = None
+    window: str | None = Field(None, validation_alias=_WIN_KEYS)
+    handle: int | None = None
+    index: int | None = None        # pick one when several controls match
+
+
+class UiSetTextBody(UiClickBody):
+    text: str
+
+
+class WinTargetBody(_Strict):
+    name: str | None = Field(None, validation_alias=AliasChoices(
+        "name", "window", "title", "title_contains"))
+    handle: int | None = None
+
+
+class WinManageBody(WinTargetBody):
+    action: str
+    x: int | None = None
+    y: int | None = None
+    w: int | None = None
+    h: int | None = None
+
+
+class WinTreeBody(_Strict):
+    window: str | None = Field(None, validation_alias=_WIN_KEYS)
+    handle: int | None = None
+    max_elements: int = 400
+
+
+class WinWaitBody(_Strict):
+    window: str | None = Field(None, validation_alias=_WIN_KEYS)
+    element: str | None = None
+    automation_id: str | None = None
+    enabled: bool = False
+    timeout: float = 15.0
+
+
+class WinLaunchBody(_Strict):
+    target: str = Field(validation_alias=AliasChoices("target", "path", "app", "command"))
+    args: list[str] | str | None = None
+    cwd: str | None = None
+    window: str | None = Field(None, validation_alias=_WIN_KEYS)
+    timeout: float = 20.0
+
+
+class ClipboardBody(_Strict):
+    text: str
+
+
 @app.post("/ui/elements", dependencies=[Depends(auth)])
-def ui_elements(body: dict | None = None):
+def ui_elements(body: UiElementsBody | None = None):
     """List controls of the foreground (or named) window as structured JSON.
-    {"window": "Save As", "max_elements": 200, "clickable_only": true}"""
+    {"window": "Save As", "max_elements": 200, "clickable_only": true}
+    (window = title substring; "handle": N also works). A window that is not
+    found is an error — it no longer falls back to the foreground window."""
     _require_uia()
-    b = body or {}
+    b = body or UiElementsBody()
     try:
-        return winmod.ui_elements(window=b.get("window"),
-                                  max_elements=int(b.get("max_elements", 200)),
-                                  clickable_only=bool(b.get("clickable_only", False)))
+        return winmod.ui_elements(window=b.window, max_elements=b.max_elements,
+                                  clickable_only=b.clickable_only, handle=b.handle)
     except RuntimeError as e:
         raise HTTPException(500, str(e))
 
 
 @app.post("/ui/click", dependencies=[Depends(auth)])
-def ui_click(body: dict):
+def ui_click(body: UiClickBody):
     """Invoke a control by name/automation id — no coordinates.
     {"name": "OK"}  or  {"automation_id": "okButton"}  (+ optional
-    "control_type": "Button", "window": "Dialog title")."""
+    "control_type": "Button", "window": "Dialog title", "index": N).
+    Several matches -> ok:false + candidates (it no longer clicks the first)."""
     _require_uia()
     before = _fg_window()
-    label = body.get("name") or body.get("automation_id")
+    label = body.name or body.automation_id
     try:
-        r = winmod.ui_click(name=body.get("name"),
-                            automation_id=body.get("automation_id"),
-                            control_type=body.get("control_type"),
-                            window=body.get("window"))
+        r = winmod.ui_click(name=body.name, automation_id=body.automation_id,
+                            control_type=body.control_type, window=body.window,
+                            handle=body.handle, index=body.index)
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
-    _log_action("ui_click", before, element=label,
-                control_type=body.get("control_type"),
+    _log_action("ui_click", before, element=label, control_type=body.control_type,
                 found=r.get("ok"), succeeded=r.get("ok"),
                 detail={"via": r.get("via"), "why": r.get("why")})
     return r
 
 
 @app.post("/ui/settext", dependencies=[Depends(auth)])
-def ui_settext(body: dict):
+def ui_settext(body: UiSetTextBody):
     """Type into a named field without clicking it first.
-    {"name": "File name:", "text": "report.pdf"}"""
+    {"name": "File name:", "text": "report.pdf"} (+ "window", "control_type", "index")"""
     _require_uia()
-    if "text" not in body:
-        raise HTTPException(400, 'need {"text": "..."} plus "name" or "automation_id"')
     before = _fg_window()
-    label = body.get("name") or body.get("automation_id")
+    label = body.name or body.automation_id
     try:
-        r = winmod.ui_set_text(text=str(body["text"]), name=body.get("name"),
-                               automation_id=body.get("automation_id"),
-                               window=body.get("window"))
+        r = winmod.ui_set_text(text=body.text, name=body.name,
+                               automation_id=body.automation_id, window=body.window,
+                               handle=body.handle, control_type=body.control_type,
+                               index=body.index)
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
-    _log_action("ui_settext", before, element=label,
-                found=r.get("ok"), succeeded=r.get("ok"))
+    _log_action("ui_settext", before, element=label, found=r.get("ok"), succeeded=r.get("ok"))
     return r
 
 
@@ -1182,99 +2321,105 @@ def win_list(visible_only: bool = True):
 
 
 @app.post("/win/focus", dependencies=[Depends(auth)])
-def win_focus(body: dict):
-    """Bring a window to the front. {"name": "Notepad"} or {"handle": 12345}."""
+def win_focus(body: WinTargetBody):
+    """Bring a window to the front. {"name": "Notepad"} or {"handle": 12345}.
+    ok:true only when Windows really made it the foreground window (#F2/#W3);
+    otherwise ok:false + the window that still has focus."""
     _require_uia()
-    return winmod.focus_window(name=body.get("name"), handle=body.get("handle"))
+    return winmod.focus_window(name=body.name, handle=body.handle)
 
 
 @app.post("/win/manage", dependencies=[Depends(auth)])
-def win_manage(body: dict):
+def win_manage(body: WinManageBody):
     """Move/resize/minimize/maximize/restore/close a window.
     {"action":"move","name":"Notepad","x":0,"y":0,"w":900,"h":600}
     action: minimize|maximize|restore|show|hide|close|move|resize."""
     _require_uia()
-    action = str(body.get("action") or "")
-    if not action:
-        raise HTTPException(400, 'need {"action": "..."}')
-    return winmod.manage_window(action, name=body.get("name"), handle=body.get("handle"),
-                                x=body.get("x"), y=body.get("y"),
-                                w=body.get("w"), h=body.get("h"))
+    return winmod.manage_window(body.action, name=body.name, handle=body.handle,
+                                x=body.x, y=body.y, w=body.w, h=body.h)
 
 
 @app.post("/win/tree", dependencies=[Depends(auth)])
-def win_tree(body: dict | None = None):
+def win_tree(body: WinTreeBody | None = None):
     """Full accessibility tree of a window as structured JSON — read this
     instead of a screenshot. {"window": "Save As", "max_elements": 400}."""
     _require_uia()
-    b = body or {}
+    b = body or WinTreeBody()
     try:
-        return winmod.accessibility_tree(window=b.get("window"),
-                                         max_elements=int(b.get("max_elements", 400)))
+        return winmod.ui_elements(window=b.window, max_elements=b.max_elements,
+                                  clickable_only=False, handle=b.handle)
     except RuntimeError as e:
         raise HTTPException(500, str(e))
 
 
 @app.post("/win/wait", dependencies=[Depends(auth)])
-def win_wait(body: dict):
+def win_wait(body: WinWaitBody):
     """Wait for a window or an element. {"window":"Save As","timeout":15} or
-    {"element":"OK","enabled":true,"window":"Save As","timeout":10}."""
+    {"element":"OK","enabled":true,"window":"Save As","timeout":10}.
+    Failures say whether the WINDOW or the ELEMENT was missing (#X1)."""
     _require_uia()
-    timeout = float(body.get("timeout", 15))
-    if body.get("element") or body.get("automation_id"):
+    if body.element or body.automation_id:
         try:
-            return winmod.wait_for_element(name=body.get("element"),
-                                           automation_id=body.get("automation_id"),
-                                           window=body.get("window"),
-                                           enabled=bool(body.get("enabled", False)),
-                                           timeout=timeout)
+            return winmod.wait_for_element(name=body.element, automation_id=body.automation_id,
+                                           window=body.window, enabled=body.enabled,
+                                           timeout=body.timeout)
         except RuntimeError as e:
             raise HTTPException(500, str(e))
-    if body.get("window"):
-        return winmod.wait_for_window(body["window"], timeout=timeout)
+    if body.window:
+        return winmod.wait_for_window(body.window, timeout=body.timeout)
     raise HTTPException(400, 'need {"window": ...} or {"element": ...}')
 
 
 @app.post("/win/launch", dependencies=[Depends(auth)])
-def win_launch(body: dict):
-    """Launch an app and wait for its window. {"target":"notepad","window":"Notepad","timeout":20}."""
+def win_launch(body: WinLaunchBody):
+    """Launch an app and wait for its window.
+    {"target":"notepad","window":"Notepad","timeout":20}  (+ "args": [...], "cwd").
+    A startup crash returns ok:false + exit_code + output_tail + log (#PYW1)."""
     _require_uia()
-    target = str(body.get("target") or "")
-    if not target:
-        raise HTTPException(400, 'need {"target": "app name or path"}')
-    return winmod.launch_and_wait(target, window=body.get("window"),
-                                  timeout=float(body.get("timeout", 20)))
+    args = [body.args] if isinstance(body.args, str) else body.args
+    return winmod.launch_and_wait(body.target, window=body.window, timeout=body.timeout,
+                                  args=args, cwd=body.cwd)
 
 
 @app.post("/win/shot", dependencies=[Depends(auth)])
-def win_shot(body: dict):
+def win_shot(body: WinTargetBody):
     """Screenshot ONE window (base64), not the whole screen.
-    {"name":"Notepad"} or {"handle":12345}."""
+    {"name":"Notepad"} or {"handle":12345}. (POST /shot {"window": ...} crops
+    without changing focus.)"""
     _require_uia()
     dest = Path(tempfile.gettempdir()) / f"winshot_{int(time.time()*1000)}.png"
-    r = winmod.screenshot_window(dest, name=body.get("name"), handle=body.get("handle"))
+    r = winmod.screenshot_window(dest, name=body.name, handle=body.handle)
     if not r.get("ok"):
         return r
     import base64 as _b64
     blob = dest.read_bytes()
-    return {"ok": True, "handle": r.get("handle"), "rect": r.get("rect"),
-            "bytes": len(blob), "mime": "image/png",
-            "b64": _b64.b64encode(blob).decode()}
+    _remember_shot(blob)
+    out = {k: v for k, v in r.items() if k != "path"}
+    return out | {"bytes": len(blob), "mime": "image/png", "b64": _b64.b64encode(blob).decode()}
 
 
 @app.get("/clipboard", dependencies=[Depends(auth)])
 def clipboard_read():
     """Read the clipboard text."""
     _require_uia()
-    return {"text": winmod.clipboard_get()}
+    try:
+        return {"ok": True, "text": winmod.clipboard_get()}
+    except RuntimeError as e:
+        return {"ok": False, "text": "", "why": str(e)}
 
 
 @app.post("/clipboard", dependencies=[Depends(auth)])
-def clipboard_write(body: dict):
-    """Set the clipboard text. {"text": "..."}."""
+def clipboard_write(body: ClipboardBody):
+    """Set the clipboard text. {"text": "..."} — verified by reading it back."""
     _require_uia()
-    ok = winmod.copy_to_clipboard(str(body.get("text", "")))
-    return {"ok": ok}
+    ok = winmod.copy_to_clipboard(body.text)
+    if not ok:
+        return {"ok": False, "why": "Windows refused the clipboard write (held by another app?)"}
+    try:
+        verified = winmod.clipboard_get() == body.text
+    except RuntimeError:
+        verified = None
+    return {"ok": True, "verified": verified}
 
 
 # ---------- 🧠 RECALL STORE — the agent's memory of past interactions ----------
@@ -1319,12 +2464,34 @@ def mem_summary(window: str | None = None, limit: int = 50):
 # ---------- 🟢 LIVE ACTIVITY — 'is the agent doing something right now?' ----------
 @app.get("/activity", dependencies=[Depends(auth)])
 def activity(window_s: float = 3.0):
-    """Active = an action happened within the last `window_s` seconds. Powers the
-    dashboard status dot and the floating desktop indicator."""
+    """Active = a request is running now, or an action happened within the
+    last `window_s` seconds. Powers the dashboard and the desktop character."""
     age = time.time() - (LAST_ACTION["ts"] or 0)
-    return {"active": LAST_ACTION["ts"] > 0 and age <= window_s,
-            "last_action": LAST_ACTION["action"], "last_target": LAST_ACTION["target"],
-            "age_s": round(age, 2) if LAST_ACTION["ts"] else None}
+    busy = BUSY["n"]
+    return {"active": busy > 0 or (LAST_ACTION["ts"] > 0 and age <= window_s),
+            "busy": busy, "last_action": LAST_ACTION["action"],
+            "last_target": LAST_ACTION["target"],
+            "age_s": round(age, 2) if LAST_ACTION["ts"] else None,
+            "last_shot_ts": LAST_SHOT["ts"] or None}
+
+
+@app.get("/activity/feed", dependencies=[Depends(auth)])
+def activity_feed(after: int = 0, limit: int = 60):
+    """What the agent did, newest last: [{id, ts, kind, text, status, ok, ms}].
+    Poll with ?after=<last id> to get only new events."""
+    with _ACT_LOCK:
+        items = [dict(e) for e in ACTIVITY if e["id"] > after]
+    return {"events": items[-max(1, min(limit, 300)):], "busy": BUSY["n"]}
+
+
+@app.get("/shot/last", dependencies=[Depends(auth)])
+def shot_last():
+    """Thumbnail (PNG) of the most recent screenshot the agent took."""
+    if not LAST_SHOT["png"]:
+        raise HTTPException(404, "no screenshot taken yet")
+    return Response(content=LAST_SHOT["png"], media_type="image/png",
+                    headers={"Cache-Control": "no-store",
+                             "X-Shot-Ts": str(LAST_SHOT["ts"])})
 
 
 @app.get("/setup/overlay", dependencies=[Depends(auth)])
@@ -1378,20 +2545,67 @@ _GUARD_CRITICAL = ("cloudflared", "agent-tunnel", "agent-bridge", "bridge_v3",
                    "launcher_win")
 # Linux verbs + Windows verbs (taskkill, Stop-Process, Stop-Service, tskill).
 _GUARD_VERB = re.compile(
-    r"(?i)\b(pkill|killall|kill|systemctl|systemd-run|sudo\s+kill"
-    r"|taskkill|tskill|stop-process|stop-service|spps)\b")
+    r"(?i)(\b(pkill|killall|kill|systemctl|systemd-run|sudo\s+kill|xkill"
+    r"|taskkill|tskill|pskill|stop-process|stop-service|spps|wmic|invoke-cimmethod"
+    r"|remove-ciminstance|terminate(process)?)\b|\.kill\s*\(|\.terminate\s*\()")
+# Ways to name a target the guard can't read: wildcards, variables,
+# concatenation, string formatting, encoded/evaluated code, cmd %vars%,
+# PowerShell backtick escapes, pipelines from Get-Process/Get-CimInstance.
+_GUARD_INDIRECT = re.compile(
+    r"(?i)[*?]|\$|%[a-z_][a-z0-9_]*%|`|\+\s*['\"]|['\"]\s*\+|-join\b|-f\b|-replace\b"
+    r"|\biex\b|invoke-expression|frombase64string|-e(nc(odedcommand)?)?\s|\bget-process\b|"
+    r"\bgps\b|\bps\b\s|get-ciminstance|get-wmiobject|\bgwmi\b|\bxargs\b|\bpgrep\b|/fi\b")
+
+
+def _protected_pids() -> dict[int, str]:
+    """PIDs that must survive: this bridge, its parents (the exe launcher) and
+    every cloudflared. Read live from the process table, not from the command."""
+    out: dict[int, str] = {os.getpid(): "this bridge"}
+    try:
+        import psutil
+        me = psutil.Process(os.getpid())
+        for p in me.parents()[:3]:
+            out.setdefault(p.pid, f"bridge parent ({p.name()})")
+        for p in psutil.process_iter(["name"]):
+            if "cloudflared" in (p.info.get("name") or "").lower():
+                out[p.pid] = "cloudflared (the tunnel)"
+    except Exception:
+        out.setdefault(os.getppid(), "bridge parent")
+    return out
 
 
 def _blast_guard(cmd: str) -> str | None:
+    """A TRIPWIRE against the agent cutting its own connection by mistake —
+    NOT a security boundary: anyone with the token has a full shell and can
+    always get around a text filter (#G1). It refuses, unless force=true:
+      * a kill/stop verb plus a bridge/tunnel name,
+      * a kill/stop verb plus the live PID of the bridge, its launcher or
+        cloudflared,
+      * a kill/stop verb whose target it can't read (wildcard, $variable,
+        concatenation, Get-Process pipeline, encoded command, ...)."""
     if not cmd or not _GUARD_VERB.search(cmd):
         return None
     low = cmd.lower()
     hits = [n for n in _GUARD_CRITICAL if n in low]
-    if not hits:
-        return None
-    return ("⛔ REFUSED: this command can kill the bridge or the tunnel (" + ", ".join(hits) +
-            ") and that severs the agent's only connection — it happened once (ISSUES.md #S6). "
-            "Use /safe-kill for app cleanup. Pass force=true if you truly mean it.")
+    tail = (" — that severs the agent's only connection (ISSUES.md #S6). Use /safe-kill for "
+            "app cleanup. Pass force=true if you truly mean it.")
+    if hits:
+        return "⛔ REFUSED: this command can kill the bridge or the tunnel (" + \
+            ", ".join(hits) + ")" + tail
+    prot = _protected_pids()
+    pid_hits = [f"{n} = {prot[int(n)]}" for n in re.findall(r"\b\d{2,7}\b", cmd)
+                if int(n) in prot]
+    if pid_hits:
+        return "⛔ REFUSED: this command names a protected process (PID " + \
+            "; ".join(pid_hits) + ")" + tail
+    m = _GUARD_INDIRECT.search(cmd)
+    if m:
+        return ("⛔ REFUSED: this command stops/kills processes, but its target is not spelled "
+                f"out (found {m.group(0).strip()!r}: wildcard / variable / pipeline), so the "
+                "guard can't tell whether it hits the tunnel — `Get-Process cloud* | "
+                "Stop-Process` would. Name the process or PID literally, use /safe-kill, or "
+                "pass force=true if you checked.")
+    return None
 
 
 @app.post("/safe-kill", dependencies=[Depends(auth)])
@@ -1402,6 +2616,19 @@ def safe_kill(body: dict):
         raise HTTPException(400, 'need {"name": "firefox"}')
     if any(n in name.lower() for n in _GUARD_CRITICAL):
         raise HTTPException(403, f"{name!r} is critical to the remote session — refusing.")
+    if re.search(r"[*?%$]", name):           # taskkill /IM cloud* would hit the tunnel (#G1)
+        raise HTTPException(400, f"{name!r}: wildcards are not allowed — give the exact name")
+    try:                                      # check what the name resolves to, live
+        import psutil
+        want = name.lower()
+        want_exe = want if want.endswith(".exe") else want + ".exe"
+        prot = _protected_pids()
+        bad = [f"{p.pid} ({prot[p.pid]})" for p in psutil.process_iter(["name"])
+               if p.pid in prot and (p.info.get("name") or "").lower() in (want, want_exe)]
+        if bad:
+            raise HTTPException(403, f"{name!r} matches a protected process: " + ", ".join(bad))
+    except ImportError:
+        pass
     if _IS_WIN and winmod:
         return winmod.kill_app(name)
     r = subprocess.run(["pkill", "-x", name], capture_output=True, text=True, timeout=10)
@@ -1413,7 +2640,27 @@ def safe_kill(body: dict):
 
 # ---------- 🩺 ONE-CALL STATUS ----------
 STARTED = time.time()
-BRIDGE_VERSION = "3.3"
+BRIDGE_VERSION = "3.4"
+
+
+def _tunnel_info() -> dict:
+    """Current + previous tunnel URLs (the launcher records every URL it gets).
+    A quick-tunnel URL changes on every restart — agents should re-read it here
+    after a reconnect instead of trusting a cached one (#S3)."""
+    if not (_IS_WIN and winmod):
+        return {}
+    try:
+        hist = json.loads((winmod.APP_DIR / "tunnel_history.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(hist, list) or not hist:
+        return {}
+    cur = hist[-1]
+    info = {"tunnel_since": cur.get("at"), "tunnel_history": hist[-5:]}
+    if len(hist) > 1:
+        info["previous_tunnel_url"] = hist[-2].get("url")
+        info["tunnel_changed"] = hist[-2].get("url") != cur.get("url")
+    return info
 
 
 def _tunnel_url() -> str | None:
@@ -1431,9 +2678,23 @@ def _tunnel_url() -> str | None:
 @app.get("/status", dependencies=[Depends(auth)])
 def status():
     """Everything about the box in ONE call — use this first after a reconnect."""
+    session = (os.environ.get("SESSIONNAME") if _IS_WIN
+               else os.environ.get("XDG_SESSION_TYPE")) or None
     out: dict = {"version": BRIDGE_VERSION, "uptime_s": int(time.time() - STARTED),
-                 "pid": os.getpid(), "session": os.environ.get("XDG_SESSION_TYPE", "?"),
-                 "wayland": _is_wayland(), "hot_tools": list(_HOT_TOOLS)}
+                 "pid": os.getpid(), "session": session,
+                 "wayland": _is_wayland(), "hot_tools": list(_HOT_TOOLS),
+                 "busy": BUSY["n"],
+                 "logs": {"audit": str(AUDIT_LOG), "errors": str(ERRORS_LOG),
+                          "bridge": os.environ.get("BRIDGE_LOG_FILE")},
+                 "recent_errors": len(RECENT_ERRORS),
+                 "security": {"bad_tokens": _auth_summary(),
+                              "hot_tools_rejected": _HOT_REJECTED,
+                              "hot_tools_enabled": _hot_enabled()}}
+    try:
+        import psutil
+        out["rss_mb"] = round(psutil.Process(os.getpid()).memory_info().rss / 2 ** 20, 1)
+    except Exception:
+        pass
 
     def _probe(key, fn):
         try:
@@ -1445,6 +2706,7 @@ def status():
     if _IS_WIN and winmod:
         out["admin"] = winmod.is_admin()
     _probe("tunnel_url", _tunnel_url)
+    out.update(_tunnel_info())
     if _IS_WIN:
         out["ydotoold"] = "n/a (Windows uses SendInput)"
         _probe("firefox", lambda: winmod.proc_running("firefox.exe"))
@@ -1536,7 +2798,52 @@ def _make_handler(fn):
     return handler
 
 
-def _register_tool(name: str, code: str, method: str) -> str:
+# hot_tools.json is exec'd at every start, so a file planted there (it used to
+# be one /files/upload away) ran silently with the bridge's rights (#HT1).
+# Now every entry carries an HMAC made with hot_tools.key, which only
+# /tools/add writes; uploads can't touch either file (_protected_dirs), entries
+# without a valid signature are NOT run, and every load is in the audit log.
+# Turn the feature off entirely with BRIDGE_HOT_TOOLS=0.
+HOT_TOOLS_KEY = STATE_DIR / "hot_tools.key"
+_HOT_REJECTED: dict[str, str] = {}
+
+
+def _hot_enabled() -> bool:
+    return os.environ.get("BRIDGE_HOT_TOOLS", "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _hot_key() -> bytes:
+    try:
+        k = HOT_TOOLS_KEY.read_text(encoding="ascii").strip()
+        if len(k) >= 32:
+            return k.encode()
+    except FileNotFoundError:
+        pass
+    k = secrets.token_hex(32)
+    HOT_TOOLS_KEY.write_text(k, encoding="ascii")
+    try:
+        os.chmod(HOT_TOOLS_KEY, 0o600)
+    except Exception:
+        pass
+    return k.encode()
+
+
+def _hot_sig(name: str, method: str, code: str) -> str:
+    msg = f"{name}\0{method.upper()}\0{code}".encode("utf-8")
+    return hmac.new(_hot_key(), msg, hashlib.sha256).hexdigest()
+
+
+def _sha(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+
+
+def _save_hot_tools() -> None:
+    data = {n: {**spec, "sig": _hot_sig(n, spec["method"], spec["code"])}
+            for n, spec in _HOT_TOOLS.items()}
+    HOT_TOOLS_FILE.write_text(json.dumps(data, indent=1))
+
+
+def _register_tool(name: str, code: str, method: str, persist: bool = True) -> str:
     import textwrap
     g: dict = {}
     exec(textwrap.dedent(code), g)
@@ -1548,40 +2855,80 @@ def _register_tool(name: str, code: str, method: str) -> str:
     app.add_api_route(path, _make_handler(fn), methods=[method.upper()],
                       dependencies=[Depends(auth)])
     _HOT_TOOLS[name] = {"code": code, "method": method.upper()}
-    HOT_TOOLS_FILE.write_text(json.dumps(_HOT_TOOLS, indent=1))
+    if persist:
+        _save_hot_tools()
     return path
 
 
 @app.post("/tools/add", dependencies=[Depends(auth)])
 def tools_add(body: ToolAdd):
+    if not _hot_enabled():
+        raise HTTPException(403, "hot tools are turned off on this PC (BRIDGE_HOT_TOOLS=0)")
     if not re.fullmatch(r"[a-zA-Z0-9_\-]+", body.name):
         raise HTTPException(400, "name: letters, digits, _ - only")
-    return {"added": _register_tool(body.name, body.code, body.method),
+    if body.method.upper() not in ("GET", "POST"):
+        raise HTTPException(400, "method: GET or POST")
+    added = _register_tool(body.name, body.code, body.method)
+    _audit_write(f"{_ts()} [hot-tool] ADDED {body.name} method={body.method.upper()} "
+                 f"code_sha256={_sha(body.code)} chars={len(body.code)} "
+                 f"(runs now and at every start)", sync=True)
+    return {"added": added, "code_sha256": _sha(body.code),
             "call": f"{body.method.upper()} /tools/{body.name} (token header)"}
 
 
 @app.get("/tools", dependencies=[Depends(auth)])
 def tools_list():
-    return {"hot_tools": list(_HOT_TOOLS)}
+    return {"hot_tools": list(_HOT_TOOLS), "enabled": _hot_enabled(),
+            "rejected_at_start": _HOT_REJECTED,
+            "file": str(HOT_TOOLS_FILE)}
 
 
 @app.post("/tools/remove", dependencies=[Depends(auth)])
 def tools_remove(body: ShellNew):   # reuse {session} shape: session=name
     name = body.session
     _HOT_TOOLS.pop(name, None)
-    HOT_TOOLS_FILE.write_text(json.dumps(_HOT_TOOLS, indent=1))
+    _save_hot_tools()
+    _audit_write(f"{_ts()} [hot-tool] REMOVED {name}", sync=True)
     path = f"/tools/{name}"
     app.routes[:] = [r for r in app.routes if getattr(r, "path", None) != path]
     return {"removed": name}
 
 
 def _reload_hot_tools():
+    """Re-load saved hot tools at start — ONLY entries signed by /tools/add."""
+    if not HOT_TOOLS_FILE.exists():
+        return
+    if not _hot_enabled():
+        _audit_write(f"{_ts()} [hot-tool] BOOT hot tools disabled (BRIDGE_HOT_TOOLS=0) — "
+                     f"{HOT_TOOLS_FILE} not loaded")
+        return
     try:
         saved = json.loads(HOT_TOOLS_FILE.read_text())
-        for name, spec in saved.items():
-            _register_tool(name, spec["code"], spec.get("method", "POST"))
-    except Exception:
-        pass
+        if not isinstance(saved, dict):
+            raise ValueError("not a JSON object")
+    except Exception as exc:
+        _audit_write(f"{_ts()} [hot-tool] BOOT {HOT_TOOLS_FILE} unreadable ({exc}) — nothing loaded")
+        return
+    for name, spec in saved.items():
+        try:
+            code, method = str(spec["code"]), str(spec.get("method", "POST")).upper()
+            if not re.fullmatch(r"[a-zA-Z0-9_\-]+", str(name)) or method not in ("GET", "POST"):
+                raise ValueError("bad name or method")
+            sig = str(spec.get("sig") or "")
+            if not sig or not hmac.compare_digest(sig, _hot_sig(name, method, code)):
+                why = "no signature" if not sig else "signature does not match"
+                _HOT_REJECTED[name] = why
+                _audit_write(f"{_ts()} [hot-tool] BOOT REJECTED {name} ({why} — NOT run; it was "
+                             f"not saved by /tools/add on this PC) code_sha256={_sha(code)}",
+                             sync=True)
+                log.warning("hot tool %r in %s NOT loaded: %s", name, HOT_TOOLS_FILE, why)
+                continue
+            _register_tool(name, code, method, persist=False)
+            _audit_write(f"{_ts()} [hot-tool] BOOT loaded {name} method={method} "
+                         f"code_sha256={_sha(code)}")
+        except Exception as exc:
+            _HOT_REJECTED[str(name)] = f"failed to load: {exc}"
+            _audit_write(f"{_ts()} [hot-tool] BOOT failed {name}: {_one_line(str(exc))}")
 
 
 _reload_hot_tools()          # survive restarts
@@ -1698,23 +3045,82 @@ def ls(path: str = "~"):
     return {"result": list_directory(path)}
 
 
+def _decode_text(raw: bytes) -> tuple[str, str]:
+    """Bytes -> (text, encoding). Honours BOMs — PowerShell's > and Out-File
+    write UTF-16, which used to come back as mojibake."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", "replace"), "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace"), "utf-16"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    if len(raw) > 8 and raw[1::2].count(0) > len(raw) // 4:
+        return raw.decode("utf-16-le", "replace"), "utf-16-le"
+    return raw.decode("utf-8", "replace"), "utf-8 (with replacements)"
+
+
+_READ_MAX_BYTES = 100 * 2 ** 20
+
+
 @app.get("/read", dependencies=[Depends(auth)])
-def read(path: str):
-    return {"result": read_file_content(path)}
+def read(path: str, offset: int = 0, max_chars: int = 20000, tail: int | None = None):
+    """Read a text file. Big files come in pages: the reply says total_chars,
+    truncated and next_offset (#R1).  ?offset=20000  ?max_chars=100000
+    ?tail=5000 (last N chars — handy for logs)."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return {"result": f"Error: file not found -> {p}", "ok": False}
+    if p.is_dir():
+        return {"result": f"Error: {p} is a directory. Use /list instead.", "ok": False}
+    size = p.stat().st_size
+    if size > _READ_MAX_BYTES:
+        return {"result": f"Error: {p} is {size} bytes — too big for /read; use "
+                          "/files/download or a /jobs command", "ok": False, "total_bytes": size}
+    try:
+        raw = p.read_bytes()
+    except Exception as exc:
+        return {"result": f"Error reading {p}: {exc}", "ok": False}
+    text, enc = _decode_text(raw)
+    total = len(text)
+    max_chars = max(1, min(int(max_chars), 2_000_000))
+    start = max(0, total - int(tail)) if tail else max(0, min(int(offset), total))
+    end = min(total, start + max_chars)
+    chunk = text[start:end]
+    truncated = start > 0 or end < total
+    header = f"# {p} ({total} chars, {len(raw)} bytes, {enc})"
+    if truncated:
+        header += f" — showing chars {start}..{end}"
+    result = f"{header}\n\n{chunk}"
+    if end < total:
+        result += (f"\n\n… [truncated: {total - end} more chars — "
+                   f"GET /read?path=…&offset={end}]")
+    return {"result": result, "ok": True, "path": str(p), "content": chunk,
+            "encoding": enc, "total_bytes": len(raw), "total_chars": total,
+            "offset": start, "returned_chars": len(chunk), "truncated": truncated,
+            "next_offset": end if end < total else None}
 
 
 class RunBody(BaseModel):
     command: str
     cwd: str | None = None
-    force: bool = False     # bypass the bridge/tunnel self-kill guard (#S6)
+    force: bool = False       # bypass the bridge/tunnel self-kill guard (#S6)
+    shell: str = "default"    # default (cmd.exe on Windows, sh on Linux) | powershell | pwsh | bash
+    timeout: int = 60         # seconds (max 600; for longer work use /jobs/start)
 
 
 @app.post("/run", dependencies=[Depends(auth)])
 def run(body: RunBody):
+    """One-shot command. {"command": "dir", "shell": "cmd"|"powershell"}.
+    The DEFAULT shell on Windows is cmd.exe (not PowerShell) — pass
+    "shell": "powershell" for PowerShell (#D1). HTTP 200 means the bridge ran
+    it; check "exit_code" / "ok" for whether the COMMAND succeeded (#RUN1).
+    "result" keeps the old STDOUT/STDERR text for older clients."""
     warn = _blast_guard(body.command)
     if warn and not body.force:
         raise HTTPException(409, warn)
-    return {"result": run_command(body.command, body.cwd)}
+    return _run_structured(body.command, body.cwd, body.shell, body.timeout)
 
 
 # ======================================================================

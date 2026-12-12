@@ -43,6 +43,15 @@ jobs:
       - name: Build one-file exe
         run: pyinstaller --clean --noconfirm agent_bridge.spec
 
+      # Real Win32 / PowerShell checks (clipboard, shell session, /run exit
+      # codes + timeouts, launch, guards). Informational: a failure shows up
+      # red in the log but does not block the release.
+      - name: Windows smoke test
+        continue-on-error: true
+        run: |
+          pip install httpx
+          python tests/smoke_windows.py
+
       - name: Upload exe artifact (per-run copy)
         uses: actions/upload-artifact@v4
         with:

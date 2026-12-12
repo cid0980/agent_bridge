@@ -20,7 +20,9 @@ read it before deploying anywhere new, and the next machine skips the entertainm
 | `platform_win.py` | Windows implementations: SendInput, mss screenshots, UI Automation, window control, clipboard, schtasks, winget, security-page opener. |
 | `interaction_log.py` | Local SQLite recall store — logs every GUI/UIA action so the agent can look up what worked before. |
 | `dashboard.py` | The web UI served at `/ui` (status, live feed, logs, setup panel). |
-| `launcher_win.py` | Windows exe entry point: token → bridge → cloudflared → dashboard → floating "agent working" circle. |
+| `launcher_win.py` | Windows exe entry point: token → bridge → cloudflared → dashboard → desktop companion. Kills leftover cloudflared, keeps old logs, dumps native crashes. |
+| `overlay_char.py` | **Miko**, the desktop companion: a little character at a desk who shows what the agent is doing (command on her terminal, the last screenshot on her monitor, clicks, typing, errors). `python overlay_char.py --demo` previews her. |
+| `tests/` | `smoke_linux.py` (runs anywhere) and `smoke_windows.py` (clipboard, PowerShell, /run on a real Windows box — runs in CI). |
 | `agent_bridge.spec` + `.github/workflows/build-windows.yml` | PyInstaller one-file build, built on a Windows GitHub Actions runner. |
 | `bridge_server.py` / `bridge_v2.py` | Earlier generations, kept for history/learning |
 | `server.py` | The **MCP-native** version — use this one with Cursor / VS Code / Claude (fastmcp optional) |
@@ -100,8 +102,10 @@ cd agent_bridge
    copy also sits under the **Actions** tab → latest run → **Artifacts**.)
 2. Double-click it. On first run it makes & saves a token, starts cloudflared,
    opens a **dashboard** in your browser, and copies the **URL + token** to your
-   clipboard. Paste that into your agent. A small "agent working" circle sits in
-   the corner while it acts (turn it off in the dashboard).
+   clipboard. Paste that into your agent. **Miko**, a little character at a
+   desk, sits in the corner and shows what the agent is doing — the command it
+   runs, the screenshot it just took, clicks and typing (right-click to hide her,
+   double-click for the dashboard).
 3. Windows will warn once that it's an unsigned app: **More info → Run anyway**.
    See the dashboard's Setup panel (and ISSUES.md #WIN) for the one-time
    Defender exclusion and the optional "start at login as admin".
@@ -136,6 +140,19 @@ cloudflared tunnel route dns agent-bridge bridge.<your-domain>
 # update the systemd unit / run command accordingly — see cloudflared docs
 ```
 
+## 🆕 v3.4 — field-test fixes (Dec 2026)
+- **No more crashes on `/clipboard`** — every Win32 call now has its real signature (64-bit handles were being chopped to 32 bits).
+- **PowerShell session works** (`/shell/*` was 500 on every call) and keeps cwd/variables between calls.
+- **`/run` tells the truth:** `exit_code`, `ok`, `stdout`, `stderr` fields; `"shell": "powershell"` runs real PowerShell with no cmd.exe quoting layer.
+- **Focus is verified:** `/win/focus` says ok only if the window really came to the front; `/gui/keys` and `/gui/type` accept `"window"` to focus first (nothing is sent if Windows refuses) and report `target_window`.
+- **Logs you can debug from:** REQ/RES audit lines with IP and errors, `/admin/errors` tracebacks, crash dumps (`crash.log`), previous run logs kept.
+- **No orphaned cloudflared** after a crash; `/status` shows when the tunnel URL changed.
+- `/read` pages large files (`truncated`, `next_offset`, `tail=`), `/files/upload` path optional, `/files/download` takes POST too, `/shot {"window": ...}` crops to one window, `/win/launch` returns the crash output of an app that dies on startup, key names `escape`/`return`/`browserback` work.
+- **Security (round 4):** a wrong token is refused *before* the body is read (a 20 MB junk POST costs ~1 ms, not 20 s); 10 wrong tokens from one IP → 429 lockout (60 s, doubling); `/openapi.json` needs the token; uploads can't write into the bridge's own folders or the Startup folder; `hot_tools.json` entries must be signed by `/tools/add` or they are **not run**.
+- **`/run` timeouts are real:** at the deadline the command *and everything it started* are killed and the reply comes back (was: waited for `ping.exe` & co. to finish, and left them running).
+- **Audit log hygiene:** typed text, clipboard text and fields named like `password`/`token`/`api_key` are stored as `<redacted N chars>`; the bridge token is never written; `agent_bridge.log` now gets one line per request too; `/admin/memory` shows memory use.
+- **New UI:** Miko the desktop companion + a redesigned dashboard.
+
 ## 🤖 Agent cheat-sheet (curl)
 
 ```bash
@@ -164,8 +181,10 @@ you get `bshell`, `bjob`, `bshot`, `bimg`, `bapp`, `binstall` …
 ## 🪟 Windows (v3.3) — click by name, not pixels
 
 The same bridge runs on Windows (input via SendInput, screenshots via mss,
-scheduling via Task Scheduler, installs via winget, shell = PowerShell). On top
-of that it adds endpoints so an agent needn't screenshot-and-guess:
+scheduling via Task Scheduler, installs via winget). Shells: the persistent
+`/shell/*` session is **PowerShell**; one-shot `/run` and `/jobs/start` use
+**cmd.exe by default** — send `"shell": "powershell"` for PowerShell. On top of
+that it adds endpoints so an agent needn't screenshot-and-guess:
 
 | area | endpoints |
 |---|---|
@@ -173,13 +192,15 @@ of that it adds endpoints so an agent needn't screenshot-and-guess:
 | **Windows** | `GET /win/list`, `POST /win/focus`, `POST /win/manage` (move/resize/min/max/close), `POST /win/tree`, `POST /win/wait`, `POST /win/launch`, `POST /win/shot` (one window) |
 | **Clipboard** | `GET /clipboard`, `POST /clipboard` |
 | **Recall store** (local SQLite history, not ML) | `POST /mem/log`, `GET /mem/query`, `GET /mem/summary`; every GUI/UIA action auto-logs |
-| **Live + UI** | `GET /activity`, dashboard at `/ui`, floating indicator toggle `POST /setup/overlay` |
+| **Live + UI** | `GET /activity`, `GET /activity/feed`, `GET /shot/last`, dashboard at `/ui`, companion toggle `POST /setup/overlay` |
+| **Debugging** | `GET /admin/audit?lines=300&grep=/run`, `GET /admin/errors` (full tracebacks; every 500 carries a `request_id`) |
 | **Setup (opens pages, changes nothing)** | `POST /setup/security`, `POST /setup/autostart {"admin":true}` |
 
-Dashboard (`http://127.0.0.1:8765/ui`): connection + URL/token with copy
-buttons, a live feed of what the agent is doing, a searchable log browser, and a
-Setup panel whose buttons open the Windows security pages for you. A small
-always-on-top circle pulses while the agent acts.
+Dashboard (`http://127.0.0.1:8765/ui`): what the agent is doing right now
+(with the last screenshot it took), an activity timeline, the audit log with
+search, server errors with tracebacks, connection details (warns when the public
+URL changed), the recall store, and a Setup panel whose buttons open the Windows
+security pages for you. Miko, the desktop companion, mirrors the same live state.
 
 **Elevated access (optional, your choice):** `POST /setup/autostart {"admin":true}`
 creates a logon task that runs the bridge with highest privileges after one
@@ -190,7 +211,12 @@ disables any security control; Windows blocks those for every program.
 ## 🔒 Security notes (read these)
 
 - The token is the **only** lock on the door. Anyone with URL + token gets a shell as your user — including `sudo` via the interactive shell. Never post them publicly; close the tunnel when done.
-- Every request is logged to `audit.log` (`~/local-mcp-bridge/` on Linux, `%APPDATA%\agent-bridge\` on Windows). The interaction recall store sits beside it as `agent_bridge_memory.db`.
+- Every request is logged to **`audit.log` in `~/local-mcp-bridge/`** — on Windows that is `C:\Users\<you>\local-mcp-bridge\audit.log` (NOT %APPDATA%). It is on disk and kept across restarts (rotates at 20 MB into `audit.log.1` … `.4`). State-changing requests are written and fsync'd *before* they run, with the client IP; failures include their error text. `GET /admin/audit` shows the tail; `/status` → `logs` prints the exact paths. Tracebacks go to `errors.log` beside it.
+- Uploads (`/files/upload`) only write inside your user folder and the temp folder unless you set `BRIDGE_WRITE_ROOTS` (a `;`-separated list on Windows, or `*`), never replace an existing file without `overwrite=true`, and never write into `~/local-mcp-bridge`, `%APPDATA%\agent-bridge` or a Startup folder.
+- What the audit log does NOT store: typed text (`/gui/type`, `/shell/type`, batch steps), clipboard text, and any JSON field named like password / secret / token / api_key — they appear as `<redacted N chars>`. Commands sent to `/run`, `/shell/run` and `/jobs/start` ARE stored in full (that is the record of what ran) — don't put passwords in command lines. `BRIDGE_AUDIT_FULL=1` turns redaction off. Size: 10 MB × 6 files max (`BRIDGE_AUDIT_MAX_MB`, `BRIDGE_AUDIT_KEEP`).
+- Wrong tokens: 10 from one address in 10 minutes → that address gets HTTP 429 for 60 s (then 2, 4 … up to 15 min). The dashboard shows a red banner when it happens. Request bodies with a wrong token are never read.
+- **Hot tools** (`/tools/add`) are Python that runs inside the bridge, now and at every start. Each saved entry is signed with `~/local-mcp-bridge/hot_tools.key`; an entry that wasn't saved by `/tools/add` on this PC is refused at start and logged (tools saved by v3.3 must be added again once). `BRIDGE_HOT_TOOLS=0` turns the feature off.
+- **The token is the only lock.** Whoever has it has a full shell as you (that's what the bridge is for). The kill-guard (refuses commands that would kill the tunnel) is a safety net against *mistakes*, not a security boundary — a determined token holder can always get around a text filter.
 - `/health` is unauthenticated but now returns only `{"ok":true}` — tool names and shell sessions are behind the token-protected `/status`.
 - Quick-tunnel traffic terminates at Cloudflare's edge. For stricter setups use a named tunnel + **Cloudflare Access**, or restrict to localhost-only and skip the tunnel entirely for LAN use.
 - `/tools/add` runs arbitrary Python — that's the point (god mode), and it's why the token matters.

@@ -38,6 +38,7 @@ TOKEN_FILE = APP_DIR / "token"
 # "safe" and "burst" all map to one solid move-press-release here.
 # ======================================================================
 user32 = ctypes.WinDLL("user32", use_last_error=True) if IS_WIN else None
+k32 = ctypes.WinDLL("kernel32", use_last_error=True) if IS_WIN else None
 
 # --- SendInput structures -------------------------------------------------
 ULONG_PTR = ctypes.POINTER(wintypes.ULONG)
@@ -62,6 +63,76 @@ class _INPUT_UNION(ctypes.Union):
 class _INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+if IS_WIN:
+    _EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+# ----------------------------------------------------------------------
+# Win32 PROTOTYPES (#CB1). Without argtypes/restype ctypes assumes every
+# return value is a 32-bit C int. On 64-bit Python that TRUNCATES pointers
+# and handles (GlobalLock returned a chopped heap address and the clipboard
+# read/write dereferenced garbage -> 0xc0000005 in _ctypes.pyd, killing the
+# whole bridge). Every user32/kernel32 call this module makes is declared
+# here, once, with its real Windows signature.
+# ----------------------------------------------------------------------
+def _proto(dll, name: str, restype, *argtypes) -> None:
+    fn = getattr(dll, name, None)
+    if fn is None:          # not exported on this Windows build — skip
+        return
+    fn.restype = restype
+    fn.argtypes = list(argtypes)
+
+
+def _declare_prototypes() -> None:
+    W = wintypes
+    u, k = user32, k32
+    # input
+    _proto(u, "SendInput", W.UINT, W.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
+    _proto(u, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
+    _proto(u, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
+    # windows
+    _proto(u, "GetForegroundWindow", W.HWND)
+    _proto(u, "GetWindowTextLengthW", ctypes.c_int, W.HWND)
+    _proto(u, "GetWindowTextW", ctypes.c_int, W.HWND, W.LPWSTR, ctypes.c_int)
+    _proto(u, "EnumWindows", W.BOOL, _EnumWindowsProc, W.LPARAM)
+    _proto(u, "IsWindow", W.BOOL, W.HWND)
+    _proto(u, "IsWindowVisible", W.BOOL, W.HWND)
+    _proto(u, "IsIconic", W.BOOL, W.HWND)
+    _proto(u, "GetWindowThreadProcessId", W.DWORD, W.HWND, ctypes.POINTER(W.DWORD))
+    _proto(u, "GetWindowRect", W.BOOL, W.HWND, ctypes.POINTER(_RECT))
+    _proto(u, "ShowWindow", W.BOOL, W.HWND, ctypes.c_int)
+    _proto(u, "SetForegroundWindow", W.BOOL, W.HWND)
+    _proto(u, "BringWindowToTop", W.BOOL, W.HWND)
+    _proto(u, "SwitchToThisWindow", None, W.HWND, W.BOOL)
+    _proto(u, "AttachThreadInput", W.BOOL, W.DWORD, W.DWORD, W.BOOL)
+    _proto(u, "GetAncestor", W.HWND, W.HWND, W.UINT)
+    _proto(u, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+    _proto(u, "MoveWindow", W.BOOL, W.HWND, ctypes.c_int, ctypes.c_int,
+           ctypes.c_int, ctypes.c_int, W.BOOL)
+    # clipboard
+    _proto(u, "OpenClipboard", W.BOOL, W.HWND)
+    _proto(u, "CloseClipboard", W.BOOL)
+    _proto(u, "EmptyClipboard", W.BOOL)
+    _proto(u, "IsClipboardFormatAvailable", W.BOOL, W.UINT)
+    _proto(u, "GetClipboardData", W.HANDLE, W.UINT)
+    _proto(u, "SetClipboardData", W.HANDLE, W.UINT, W.HANDLE)
+    # kernel32
+    _proto(k, "GlobalAlloc", W.HGLOBAL, W.UINT, ctypes.c_size_t)
+    _proto(k, "GlobalLock", ctypes.c_void_p, W.HGLOBAL)
+    _proto(k, "GlobalUnlock", W.BOOL, W.HGLOBAL)
+    _proto(k, "GlobalFree", W.HGLOBAL, W.HGLOBAL)
+    _proto(k, "GlobalSize", ctypes.c_size_t, W.HGLOBAL)
+    _proto(k, "GetCurrentThreadId", W.DWORD)
+
+
+if IS_WIN:
+    _declare_prototypes()
 
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
@@ -140,8 +211,26 @@ def scroll(dy: int) -> dict:
 
 
 # --- keyboard -------------------------------------------------------------
+_EXTENDEDKEY = 0x0001
+# Keys that live on the "extended" part of the keyboard. Without
+# KEYEVENTF_EXTENDEDKEY Windows reads VK_LEFT as NUMPAD-4 — so "alt+left"
+# became Alt+Numpad4 (an Alt-code), which is why browser Back did nothing (#K1).
+_EXTENDED_VK = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,   # pgup..down
+                0x2C, 0x2D, 0x2E,                                   # prtsc ins del
+                0x5B, 0x5C, 0x5D,                                   # win, apps
+                0x6F, 0x90, 0xA3, 0xA5,                             # num/, numlock, rctrl, ralt
+                *range(0xA6, 0xB8)}                                 # browser + media keys
+
+
 def _key_event(vk: int, up: bool) -> _INPUT:
-    ki = _KEYBDINPUT(vk, 0, _KEYUP if up else 0, 0, None)
+    flags = _KEYUP if up else 0
+    if vk in _EXTENDED_VK:
+        flags |= _EXTENDEDKEY
+    try:
+        scan = user32.MapVirtualKeyW(vk, 0) & 0xFFFF   # MAPVK_VK_TO_VSC: games read scan codes
+    except Exception:
+        scan = 0
+    ki = _KEYBDINPUT(vk, scan, flags, 0, None)
     return _INPUT(_INPUT_KEYBOARD, _INPUT_UNION(ki=ki))
 
 
@@ -168,7 +257,26 @@ _VK = {
     "left": 0x25, "right": 0x27, "up": 0x26, "down": 0x28,
     "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
     "delete": 0x2E, "insert": 0x2D, "minus": 0xBD, "equal": 0xBB,
+    "browserback": 0xA6, "browserforward": 0xA7, "browserrefresh": 0xA8,
+    "browserhome": 0xAC, "capslock": 0x14, "printscreen": 0x2C, "pause": 0x13,
+    "menu": 0x5D, "numlock": 0x90, "scrolllock": 0x91,
+    "comma": 0xBC, "period": 0xBE, "slash": 0xBF, "semicolon": 0xBA,
+    "quote": 0xDE, "bracketleft": 0xDB, "bracketright": 0xDD, "backslash": 0xDC,
+    "backquote": 0xC0, "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD,
 }
+# Friendly aliases -> canonical names (shared spelling with the Linux keymap).
+KEY_ALIASES = {"escape": "esc", "return": "enter", "del": "delete", "ins": "insert",
+               "pgup": "pageup", "pgdn": "pagedown", "spacebar": "space",
+               "back": "browserback", "forward": "browserforward",
+               "apps": "menu", "prtsc": "printscreen", "dash": "minus", "equals": "equal"}
+
+
+def norm_key(name: str) -> str:
+    """'Browser_Back' / 'browser-back' / 'ESCAPE' -> 'browserback' / 'esc'."""
+    k = str(name).strip().lower().replace("_", "").replace(" ", "")
+    if len(k) > 1:
+        k = k.replace("-", "")
+    return KEY_ALIASES.get(k, k)
 _VK.update({c: 0x41 + i for i, c in enumerate("abcdefghijklmnopqrstuvwxyz")})
 _VK.update({str(d): 0x30 + d for d in range(10)})
 _VK.update({f"f{i}": 0x70 + (i - 1) for i in range(1, 13)})  # F1=0x70 .. F12=0x7B
@@ -177,7 +285,7 @@ _VK_MODS = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10,
 
 
 def key_combo(combo: str) -> dict:
-    parts = [k.strip().lower() for k in str(combo).split("+") if k.strip()]
+    parts = [norm_key(k) for k in str(combo).split("+") if k.strip()]
     mods, keys = [], []
     for k in parts:
         if k in _VK_MODS:
@@ -256,12 +364,28 @@ def foreground_title() -> str:
         return ""
     try:
         hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
         n = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
         return buf.value or ""
     except Exception:
         return ""
+
+
+def foreground_info() -> dict:
+    """{handle, title, process} of the window that receives keystrokes right now."""
+    if not IS_WIN:
+        return {}
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"handle": 0, "title": "", "process": ""}
+        return {"handle": int(hwnd), "title": _title_of(hwnd)[:120],
+                "process": _proc_name(_pid_of(hwnd))}
+    except Exception:
+        return {}
 
 
 # ======================================================================
@@ -376,27 +500,43 @@ def security_checklist() -> list[str]:
 # CLIPBOARD — copy the URL+token block so the user can paste into the arena.
 # Pure Win32 (no pyperclip dependency).
 # ======================================================================
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+
+
+def _open_clipboard(tries: int = 20) -> bool:
+    """Another app (a clipboard manager, RDP, Office) can hold the clipboard
+    for a few ms — retry briefly instead of failing on the first try."""
+    for _ in range(tries):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.03)
+    return False
+
+
 def copy_to_clipboard(text: str) -> bool:
     if not IS_WIN:
         return False
-    CF_UNICODETEXT = 13
-    GMEM_MOVEABLE = 0x0002
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    data = (text or "").encode("utf-16-le") + b"\x00\x00"
     try:
-        if not user32.OpenClipboard(None):
+        if not _open_clipboard():
             return False
         try:
-            user32.EmptyClipboard()
-            buf = ctypes.create_unicode_buffer(text)
-            size = ctypes.sizeof(buf)
-            h = k32.GlobalAlloc(GMEM_MOVEABLE, size)
+            if not user32.EmptyClipboard():
+                return False
+            h = k32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
             if not h:
                 return False
             ptr = k32.GlobalLock(h)
-            ctypes.memmove(ptr, buf, size)
+            if not ptr:
+                k32.GlobalFree(h)
+                return False
+            ctypes.memmove(ptr, data, len(data))
             k32.GlobalUnlock(h)
-            user32.SetClipboardData(CF_UNICODETEXT, h)
-            return True
+            if not user32.SetClipboardData(_CF_UNICODETEXT, h):
+                k32.GlobalFree(h)          # ownership was NOT transferred
+                return False
+            return True                    # the clipboard owns h now
         finally:
             user32.CloseClipboard()
     except Exception:
@@ -504,27 +644,87 @@ def _clickable(ctrl) -> bool:
         return False
 
 
-def _window_root(auto, window: str | None):
-    """Foreground window by default, or the top-level window whose title/name
-    contains `window`."""
+def _window_root(auto, window: str | None = None, handle: int | None = None):
+    """Foreground window when no scope is given. With a scope, the matching
+    top-level window — or None. It used to fall back to the FOREGROUND window
+    when the named one wasn't found, silently acting on the wrong app (#U2/#X1)."""
+    if handle:
+        try:
+            return auto.ControlFromHandle(int(handle))
+        except Exception:
+            return None
     if not window:
         return auto.GetForegroundControl()
+    hwnd = _find_hwnd(name=window)
+    if hwnd:
+        try:
+            return auto.ControlFromHandle(hwnd)
+        except Exception:
+            pass
     needle = window.lower()
-    root = auto.GetRootControl()
-    for w in root.GetChildren():
+    for w in auto.GetRootControl().GetChildren():
         try:
             if needle in (w.Name or "").lower():
                 return w
         except Exception:
             continue
-    return auto.GetForegroundControl()
+    return None
+
+
+def _no_window(window, handle) -> dict:
+    return {"ok": False, "why": f"no window matching {window or handle!r}",
+            "hint": "GET /win/list shows the open windows and their titles"}
+
+
+def _describe(ctrl) -> dict:
+    try:
+        return {"name": (ctrl.Name or "")[:80], "control_type": ctrl.ControlTypeName,
+                "automation_id": getattr(ctrl, "AutomationId", "") or "",
+                "clickable": _clickable(ctrl), "rect": _rect(ctrl)}
+    except Exception:
+        return {}
+
+
+def _narrow(matches: list, name: str | None, prefer) -> list:
+    """Cut an ambiguous match list down: exact name beats substring, then
+    controls that can actually do the job (prefer) beat labels."""
+    if len(matches) > 1 and name:
+        want = name.strip().lower()
+        exact = [c for c in matches if (c.Name or "").strip().lower() == want]
+        if exact:
+            matches = exact
+    if len(matches) > 1:
+        good = [c for c in matches if prefer(c)]
+        if good:
+            matches = good
+    return matches
+
+
+def _choose(matches: list, name, index) -> tuple[object | None, dict | None]:
+    """(control, None) or (None, error-response) — ok:false on ambiguity
+    instead of quietly invoking matches[0] (#U2)."""
+    if index is not None:
+        try:
+            return matches[int(index)], None
+        except (IndexError, ValueError):
+            return None, {"ok": False, "why": f"index {index} out of range "
+                          f"({len(matches)} matches)",
+                          "candidates": [_describe(c) for c in matches[:15]]}
+    if len(matches) > 1:
+        return None, {"ok": False, "why": f"ambiguous: {len(matches)} controls match",
+                      "candidates": [_describe(c) for c in matches[:15]],
+                      "hint": "add control_type / automation_id, or pass "
+                              '"index": N to pick one of the candidates'}
+    return matches[0], None
 
 
 def ui_elements(window: str | None = None, max_elements: int = 200,
-                clickable_only: bool = False) -> dict:
+                clickable_only: bool = False, handle: int | None = None) -> dict:
     auto = _auto()
-    top = _window_root(auto, window)
+    top = _window_root(auto, window, handle)
     if not top:
+        if window or handle:
+            return {**_no_window(window, handle), "window": None, "elements": []}
         return {"window": None, "elements": [], "note": "no foreground window found"}
     out, count = [], 0
 
@@ -593,18 +793,23 @@ def _find_control(auto, top, name=None, automation_id=None, control_type=None):
 
 
 def ui_click(name=None, automation_id=None, control_type=None,
-             window: str | None = None) -> dict:
+             window: str | None = None, handle: int | None = None,
+             index: int | None = None) -> dict:
     if not name and not automation_id:
         raise ValueError('need {"name": "OK"} or {"automation_id": "..."}')
     auto = _auto()
-    top = _window_root(auto, window)
+    top = _window_root(auto, window, handle)
     if not top:
-        return {"ok": False, "why": "no foreground window"}
+        return _no_window(window, handle) if (window or handle) else \
+            {"ok": False, "why": "no foreground window"}
     matches = _find_control(auto, top, name, automation_id, control_type)
     if not matches:
-        return {"ok": False, "why": "no matching control",
+        return {"ok": False, "why": "no matching control", "window": (top.Name or "")[:80],
                 "hint": "call /ui/elements to see real control names"}
-    ctrl = matches[0]
+    matches = _narrow(matches, name, _clickable)
+    ctrl, err = _choose(matches, name, index)
+    if err:
+        return {**err, "window": (top.Name or "")[:80]}
     label = (ctrl.Name or "")[:60]
     # Prefer the semantic Invoke/Toggle/Select pattern; fall back to a real click.
     try:
@@ -642,15 +847,6 @@ def ui_click(name=None, automation_id=None, control_type=None,
 # Pure Win32 via ctypes (plus mss for the scoped shot); process names use
 # psutil when present. Nothing here touches a security control.
 # ======================================================================
-if IS_WIN:
-    _EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-
-class _RECT(ctypes.Structure):
-    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-
 _SW = {"minimize": 6, "maximize": 3, "restore": 9, "show": 5, "hide": 0}
 _WM_CLOSE = 0x0010
 
@@ -683,7 +879,7 @@ def _rect_of(hwnd) -> list[int]:
 
 
 def list_windows(visible_only: bool = True) -> dict:
-    fg = user32.GetForegroundWindow()
+    fg = user32.GetForegroundWindow() or 0
     wins: list[dict] = []
 
     def cb(hwnd, _lparam):
@@ -709,7 +905,8 @@ def list_windows(visible_only: bool = True) -> dict:
 
 def _find_hwnd(name: str | None = None, handle: int | None = None):
     if handle:
-        return int(handle)
+        h = int(handle)
+        return h if (not IS_WIN or user32.IsWindow(h)) else None
     if not name:
         return None
     needle = name.lower()
@@ -726,19 +923,140 @@ def _find_hwnd(name: str | None = None, handle: int | None = None):
         return True
 
     user32.EnumWindows(_EnumWindowsProc(cb), 0)
-    return match[0] if match else None
+    if not match:
+        return None
+    # exact title first, then "<doc> - App" style suffix, then any substring
+    for pred in (lambda t: t == needle, lambda t: t.endswith(needle)):
+        for h in match:
+            if pred(_title_of(h).lower()):
+                return h
+    return match[0]
+
+
+_GA_ROOTOWNER = 3
+_VK_MENU = 0x12
+
+
+def _root_owner(hwnd) -> int:
+    try:
+        return int(user32.GetAncestor(hwnd, _GA_ROOTOWNER) or hwnd)
+    except Exception:
+        return int(hwnd)
+
+
+def _is_foreground(hwnd) -> bool:
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    return int(fg) == int(hwnd) or _root_owner(fg) == _root_owner(hwnd)
+
+
+def _wait_foreground(hwnd, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if _is_foreground(hwnd):
+            return True
+        time.sleep(0.04)
+    return _is_foreground(hwnd)
+
+
+def force_foreground(hwnd) -> dict:
+    """Bring hwnd to the front and VERIFY it (#F2/#W3). Windows' foreground
+    lock lets a background process's SetForegroundWindow fail silently, so
+    each step is checked with GetForegroundWindow and the next, stronger
+    method is tried: plain -> AttachThreadInput -> double-Alt nudge ->
+    SwitchToThisWindow. Returns ok:false with the real foreground window
+    when every method was refused — never a fake success."""
+    hwnd = int(hwnd)
+    if not user32.IsWindow(hwnd):
+        return {"ok": False, "why": "that window handle no longer exists"}
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, _SW["restore"])      # only un-minimize; keep maximized ones maximized
+    elif not user32.IsWindowVisible(hwnd):
+        user32.ShowWindow(hwnd, _SW["show"])
+    if _is_foreground(hwnd):
+        return {"ok": True, "method": "already-foreground"}
+    tried = []
+
+    tried.append("SetForegroundWindow")
+    user32.SetForegroundWindow(hwnd)
+    if _wait_foreground(hwnd, 0.25):
+        return {"ok": True, "method": tried[-1]}
+
+    tried.append("AttachThreadInput")
+    cur = k32.GetCurrentThreadId()
+    fg = user32.GetForegroundWindow()
+    tids = {user32.GetWindowThreadProcessId(fg, None) if fg else 0,
+            user32.GetWindowThreadProcessId(hwnd, None)}
+    attached = []
+    try:
+        for tid in tids:
+            if tid and tid != cur and user32.AttachThreadInput(cur, tid, True):
+                attached.append(tid)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        for tid in attached:
+            user32.AttachThreadInput(cur, tid, False)
+    if _wait_foreground(hwnd, 0.35):
+        return {"ok": True, "method": tried[-1]}
+
+    # Windows allows the switch when OUR process sent the last input. Two Alt
+    # taps (down/up twice) satisfy that and cancel each other's menu toggle.
+    tried.append("alt-nudge")
+    try:
+        _send(*([_key_event(_VK_MENU, False), _key_event(_VK_MENU, True)] * 2))
+    except Exception:
+        pass
+    user32.SetForegroundWindow(hwnd)
+    if _wait_foreground(hwnd, 0.35):
+        return {"ok": True, "method": tried[-1]}
+
+    tried.append("SwitchToThisWindow")
+    try:
+        user32.SwitchToThisWindow(hwnd, True)
+    except Exception:
+        pass
+    if _wait_foreground(hwnd, 0.6):
+        return {"ok": True, "method": tried[-1]}
+
+    return {"ok": False, "tried": tried, "foreground": foreground_info(),
+            "why": "foreground lock: Windows refused to bring this window to the "
+                   "front. Keystrokes would go to the 'foreground' window instead."}
 
 
 def focus_window(name=None, handle=None) -> dict:
     hwnd = _find_hwnd(name, handle)
     if not hwnd:
-        return {"ok": False, "why": "no matching window"}
+        return {"ok": False, "why": f"no matching window ({name or handle!r})"}
     try:
-        user32.ShowWindow(hwnd, _SW["restore"])
-        user32.SetForegroundWindow(hwnd)
-        return {"ok": True, "handle": hwnd, "title": _title_of(hwnd)[:80]}
+        r = force_foreground(hwnd)
     except Exception as e:
-        return {"ok": False, "why": str(e)}
+        r = {"ok": False, "why": f"{type(e).__name__}: {e}"}
+    return {**r, "handle": int(hwnd), "title": _title_of(hwnd)[:80]}
+
+
+def window_rect(name=None, handle=None) -> tuple[int, list[int]] | None:
+    """(hwnd, [l,t,r,b]) — the VISIBLE frame (DWM extended bounds), which
+    excludes the invisible ~7 px resize borders Windows 10/11 add."""
+    hwnd = _find_hwnd(name, handle)
+    if not hwnd or not user32.IsWindow(hwnd):
+        return None
+    try:
+        r = _RECT()
+        dwm = ctypes.WinDLL("dwmapi")
+        if dwm.DwmGetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(9),   # DWMWA_EXTENDED_FRAME_BOUNDS
+                                     ctypes.byref(r), wintypes.DWORD(ctypes.sizeof(r))) == 0:
+            return int(hwnd), [r.left, r.top, r.right, r.bottom]
+    except Exception:
+        pass
+    return int(hwnd), _rect_of(hwnd)
+
+
+def virtual_origin() -> tuple[int, int]:
+    """Top-left of the stitched all-monitor screenshot (can be negative)."""
+    return (user32.GetSystemMetrics(_SM_XVIRTUALSCREEN),
+            user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
 
 
 def manage_window(action: str, name=None, handle=None,
@@ -789,9 +1107,11 @@ def wait_for_element(name=None, automation_id=None, window: str | None = None,
                      enabled: bool = False, timeout: float = 15.0) -> dict:
     auto = _auto()
     deadline = time.time() + max(0.5, min(float(timeout), 120))
+    saw_window = None
     while time.time() < deadline:
         top = _window_root(auto, window)
         if top:
+            saw_window = (top.Name or "")[:80]
             for ctrl in _find_control(auto, top, name, automation_id, None):
                 if not enabled:
                     return {"ok": True, "found": True, "name": (ctrl.Name or "")[:60]}
@@ -802,53 +1122,120 @@ def wait_for_element(name=None, automation_id=None, window: str | None = None,
                 except Exception:
                     return {"ok": True, "found": True, "name": (ctrl.Name or "")[:60]}
         time.sleep(0.4)
-    return {"ok": False, "why": f"element not "
-            f"{'enabled' if enabled else 'found'} within {timeout}s"}
+    if saw_window is None:
+        return {"ok": False, "window_found": False,
+                "why": f"window {window!r} not found within {timeout}s" if window
+                else f"no foreground window within {timeout}s"}
+    return {"ok": False, "window_found": True, "window": saw_window,
+            "why": f"window found, but element {name or automation_id!r} not "
+                   f"{'enabled' if enabled else 'found'} in it within {timeout}s",
+            "hint": "POST /ui/elements with the same window lists what it contains"}
 
 
 def clipboard_get() -> str:
+    """Clipboard text ('' when it holds no text). Raises RuntimeError when the
+    clipboard is locked by another app, so the caller can say so."""
     if not IS_WIN:
         return ""
-    CF_UNICODETEXT = 13
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+        return ""
+    if not _open_clipboard():
+        raise RuntimeError("clipboard is busy (another app holds it open) — retry")
     try:
-        if not user32.OpenClipboard(None):
+        h = user32.GetClipboardData(_CF_UNICODETEXT)
+        if not h:
+            return ""
+        ptr = k32.GlobalLock(h)
+        if not ptr:
             return ""
         try:
-            h = user32.GetClipboardData(CF_UNICODETEXT)
-            if not h:
-                return ""
-            ptr = k32.GlobalLock(h)
-            text = ctypes.c_wchar_p(ptr).value or ""
-            k32.GlobalUnlock(h)
-            return text
+            n_chars = int(k32.GlobalSize(h)) // 2      # bounded read, never past the block
+            text = ctypes.wstring_at(ptr, n_chars) if n_chars else ""
         finally:
-            user32.CloseClipboard()
+            k32.GlobalUnlock(h)
+        cut = text.find("\x00")
+        return text[:cut] if cut >= 0 else text
+    finally:
+        user32.CloseClipboard()
+
+
+def _tail(path: Path, n: int = 1500) -> str:
+    try:
+        data = path.read_bytes()[-n:]
+        return data.decode("utf-8", "replace").strip()
     except Exception:
         return ""
 
 
-def launch_and_wait(target: str, window: str | None = None,
-                    timeout: float = 20.0) -> dict:
-    """Start an app (path or name) and wait until a window shows up — by title
-    if `window` is given, else by the new process's pid."""
+def _new_process(pid: int, since: float) -> bool:
     try:
-        proc = subprocess.Popen(target, shell=True)
+        import psutil
+        return psutil.Process(pid).create_time() >= since - 1.0
+    except Exception:
+        return False
+
+
+def launch_and_wait(target: str, window: str | None = None, timeout: float = 20.0,
+                    args: list[str] | None = None, cwd: str | None = None) -> dict:
+    """Start an app and wait for its window (#PYW1). The child's stdout+stderr
+    go to a log the bridge keeps, so a startup crash comes back as ok:false +
+    exit code + the last lines of output instead of a bare window_ready:false.
+    Without `window`, ANY new window from a process started by this launch
+    counts (the old code waited for cmd.exe's own pid, which never owns a
+    window, so it always timed out)."""
+    log_dir = Path(tempfile.gettempdir()) / "bridge_launch"
+    log_dir.mkdir(exist_ok=True)
+    log_path = log_dir / f"launch_{int(time.time() * 1000)}.log"
+    cmd = target + ((" " + subprocess.list2cmdline([str(a) for a in args])) if args else "")
+    try:
+        before = {w["handle"] for w in list_windows()["windows"]}
+    except Exception:
+        before = set()
+    t0 = time.time()
+    try:
+        with open(log_path, "wb") as lf:          # child inherits it; our copy closes
+            proc = subprocess.Popen(cmd, shell=True, stdout=lf, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, cwd=cwd or None)
     except Exception as e:
         return {"ok": False, "why": f"could not launch: {e}"}
-    deadline = time.time() + max(1.0, min(float(timeout), 120))
+    base = {"launched": True, "command": cmd, "log": str(log_path)}
+    if "pythonw" in cmd.lower():
+        base["note_pythonw"] = ("pythonw has no console; its tracebacks are captured "
+                                "in 'log' (GET /read?path=...)")
+    deadline = t0 + max(1.0, min(float(timeout), 120))
     while time.time() < deadline:
         if window:
             hwnd = _find_hwnd(name=window)
             if hwnd:
-                return {"ok": True, "handle": hwnd, "title": _title_of(hwnd)[:80]}
+                return {"ok": True, "window_ready": True, "handle": hwnd,
+                        "title": _title_of(hwnd)[:80], **base}
         else:
-            found = [w for w in list_windows()["windows"] if w["pid"] == proc.pid]
-            if found:
-                return {"ok": True, "handle": found[0]["handle"], "title": found[0]["title"]}
-        time.sleep(0.5)
-    return {"ok": True, "launched": True, "window_ready": False,
-            "note": "app launched but no matching window appeared yet"}
+            try:
+                new = [w for w in list_windows()["windows"] if w["handle"] not in before]
+            except Exception:
+                new = []
+            mine = [w for w in new if w["pid"] == proc.pid or _new_process(w["pid"], t0)]
+            if mine:
+                return {"ok": True, "window_ready": True, "handle": mine[0]["handle"],
+                        "title": mine[0]["title"], "pid": mine[0]["pid"], **base}
+        rc = proc.poll()
+        out = _tail(log_path)
+        if (rc not in (None, 0)) or "Traceback (most recent call last)" in out:
+            return {"ok": False, "window_ready": False, "exited": rc is not None,
+                    "exit_code": rc, "output_tail": out[-1200:],
+                    "why": "the app failed during startup — see output_tail", **base}
+        time.sleep(0.4)
+    rc = proc.poll()
+    out = _tail(log_path)
+    res = {"ok": True, "window_ready": False, "exit_code": rc,
+           "still_running": rc is None, **base}
+    if out:
+        res["output_tail"] = out[-1200:]
+    res["note"] = ("no matching window appeared within the timeout; "
+                   + ("the launcher is still running" if rc is None else
+                      "the launcher (cmd) exited normally — the app may run without a "
+                      "window, still be starting, or have exited; check output_tail/log"))
+    return res
 
 
 def screenshot_window(dest: Path, name=None, handle=None) -> dict:
@@ -856,12 +1243,11 @@ def screenshot_window(dest: Path, name=None, handle=None) -> dict:
     if not hwnd:
         return {"ok": False, "why": "no matching window"}
     try:
-        user32.ShowWindow(hwnd, _SW["restore"])
-        user32.SetForegroundWindow(hwnd)
+        focus = force_foreground(hwnd)
         time.sleep(0.2)
-    except Exception:
-        pass
-    l, t, r, b = _rect_of(hwnd)
+    except Exception as e:
+        focus = {"ok": False, "why": str(e)}
+    l, t, r, b = (window_rect(handle=hwnd) or (hwnd, _rect_of(hwnd)))[1]
     w, h = max(1, r - l), max(1, b - t)
     try:
         import mss
@@ -869,24 +1255,40 @@ def screenshot_window(dest: Path, name=None, handle=None) -> dict:
         with mss.mss() as sct:
             img = sct.grab({"left": l, "top": t, "width": w, "height": h})
             mss.tools.to_png(img.rgb, img.size, output=str(dest))
-        return {"ok": True, "handle": hwnd, "rect": [l, t, r, b], "path": str(dest)}
+        return {"ok": True, "handle": hwnd, "rect": [l, t, r, b], "path": str(dest),
+                "focused": bool(focus.get("ok")),
+                **({} if focus.get("ok") else
+                   {"warning": "window could not be brought to the front; other "
+                               "windows may cover part of this capture"})}
     except Exception as e:
         return {"ok": False, "why": f"capture failed: {e}"}
 
 
+def _has_value(ctrl) -> bool:
+    try:
+        return bool(ctrl.GetValuePattern())
+    except Exception:
+        return False
+
+
 def ui_set_text(text: str, name=None, automation_id=None,
-                window: str | None = None) -> dict:
+                window: str | None = None, handle: int | None = None,
+                control_type: str | None = None, index: int | None = None) -> dict:
     if not name and not automation_id:
         raise ValueError('need {"name": ...} or {"automation_id": ...} plus "text"')
     auto = _auto()
-    top = _window_root(auto, window)
+    top = _window_root(auto, window, handle)
     if not top:
-        return {"ok": False, "why": "no foreground window"}
-    matches = _find_control(auto, top, name, automation_id, None)
+        return _no_window(window, handle) if (window or handle) else \
+            {"ok": False, "why": "no foreground window"}
+    matches = _find_control(auto, top, name, automation_id, control_type)
     if not matches:
-        return {"ok": False, "why": "no matching field",
+        return {"ok": False, "why": "no matching field", "window": (top.Name or "")[:80],
                 "hint": "call /ui/elements to see real field names"}
-    ctrl = matches[0]
+    matches = _narrow(matches, name, _has_value)
+    ctrl, err = _choose(matches, name, index)
+    if err:
+        return {**err, "window": (top.Name or "")[:80]}
     try:
         vp = ctrl.GetValuePattern()
         if vp:

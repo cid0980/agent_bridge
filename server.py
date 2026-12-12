@@ -23,9 +23,26 @@ import subprocess
 import time
 from pathlib import Path
 
-from fastmcp import FastMCP
+# fastmcp is only needed for the MCP transport (fastmcp run server.py). The HTTP
+# bridge (bridge_v3.py) just reuses the plain functions below, and the packaged
+# Windows exe does not ship fastmcp — so import it lazily with a no-op fallback
+# decorator. `fastmcp dev server.py` / `fastmcp run server.py` still work when
+# fastmcp is installed.
+try:
+    from fastmcp import FastMCP
+    mcp = FastMCP("local-system-bridge")
+except Exception:  # fastmcp not installed (e.g. inside the bundled exe)
+    class _StubMCP:
+        def tool(self, *a, **k):
+            def deco(fn):
+                return fn
+            return deco
 
-mcp = FastMCP("local-system-bridge")
+        def run(self, *a, **k):
+            raise SystemExit("fastmcp is not installed — this is the MCP-only mode. "
+                             "Run bridge_v3.py for the HTTP bridge instead.")
+
+    mcp = _StubMCP()
 
 MAX_CHARS = 20_000   # safety cap so a huge file / output doesn't flood the agent
 CMD_TIMEOUT = 60     # seconds

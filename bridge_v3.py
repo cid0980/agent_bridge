@@ -121,6 +121,57 @@ _SHELL_MARKER = "==BRIDGE-PROMPT-a91kx7=="
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 _IS_WIN = os.name == "nt"
 
+# Windows OS-specific implementations (input, screenshot, kill, cron, install).
+# On Linux this stays None and the existing ydotool/portal/pkill paths run.
+winmod = None
+if _IS_WIN:
+    try:
+        import platform_win as winmod
+    except Exception as _winexc:  # pragma: no cover
+        print(f"[warn] platform_win import failed: {_winexc}")
+        winmod = None
+
+# Local recall store (SQLite) — every GUI/UIA action is logged so the agent
+# can look up what it did in an app before. Import never hard-fails.
+try:
+    import interaction_log as ilog
+except Exception as _ilexc:  # pragma: no cover
+    print(f"[warn] interaction_log import failed: {_ilexc}")
+    ilog = None
+
+
+def _fg_window() -> str:
+    try:
+        return winmod.foreground_title() if (_IS_WIN and winmod) else ""
+    except Exception:
+        return ""
+
+
+# Live "is the agent doing something right now" signal — read by the web
+# dashboard's status dot and by the floating desktop indicator.
+LAST_ACTION = {"ts": 0.0, "action": None, "target": None}
+
+# State dir for small UI flags (overlay on/off), per OS.
+_UI_STATE_DIR = (winmod.APP_DIR if (_IS_WIN and winmod) else STATE_DIR)
+_OVERLAY_OFF_FLAG = _UI_STATE_DIR / "overlay.off"
+
+
+def _log_action(action, before="", element=None, control_type=None,
+                coords=None, found=None, succeeded=None, detail=None):
+    """Append one row to the recall store, comparing the foreground window
+    before and after to note whether the action changed the screen. Silent."""
+    LAST_ACTION.update(ts=time.time(), action=action, target=element)
+    if not ilog:
+        return
+    try:
+        after = _fg_window()
+        changed = (before != after) if (before or after) else None
+        ilog.record(action, window=(before or after or None), element=element,
+                    control_type=control_type, coords=coords, found=found,
+                    succeeded=succeeded, window_changed=changed, detail=detail)
+    except Exception:
+        pass
+
 
 class Shell:
     """A long-lived interactive shell. cwd / env / aliases persist per session."""
@@ -128,9 +179,14 @@ class Shell:
     def __init__(self):
         import pexpect
         if _IS_WIN:
+            # PowerShell: set the prompt to the marker via a prompt function.
             from pexpect.popen_spawn import PopenSpawn
-            self.sh = PopenSpawn("cmd.exe", encoding="utf-8", timeout=30)
-            self.sh.sendline(f"prompt {_SHELL_MARKER}$G")
+            self.sh = PopenSpawn(
+                "powershell.exe -NoLogo -NoProfile -NoExit -Command -",
+                encoding="utf-8", timeout=30)
+            self.sh.sendline(
+                f"function prompt {{ '{_SHELL_MARKER}' }}; "
+                "$ProgressPreference='SilentlyContinue'")
         else:
             self.sh = pexpect.spawn(
                 "/bin/bash", ["--norc", "-i"], encoding="utf-8", timeout=30,
@@ -417,6 +473,10 @@ def _portal_shot(dest: Path) -> bool:
 
 
 def _do_screenshot(dest: Path) -> Path:
+    # Windows → mss directly (no Wayland portal; the Linux portal path below
+    # calls os.getuid(), which does not exist on Windows).
+    if _IS_WIN and winmod:
+        return winmod.screenshot(dest)
     # Wayland → portal first, ALWAYS. Legacy tools only as X11 fallbacks.
     if _is_wayland() and _portal_shot(dest):
         return dest
@@ -565,6 +625,51 @@ def _ydo(*args: str) -> str:
 _BTN_LEFT = 272  # evdev BTN_LEFT
 
 
+# ---- cross-platform input primitives: Windows -> SendInput, else ydotool ----
+def _p_move(x: int, y: int) -> dict:
+    if _IS_WIN and winmod:
+        return winmod.move(x, y)
+    _ydo("mousemove", "-a", str(int(x)), str(int(y)))
+    return {"moved": [int(x), int(y)]}
+
+
+def _p_type(text: str) -> dict:
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.type_text(text)
+    else:
+        _ydo("type", "--", text)
+        r = {"typed": len(text)}
+    _log_action("type", before, detail={"chars": len(text)}, succeeded=True)
+    return r
+
+
+def _p_scroll(dy: int) -> dict:
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.scroll(dy)
+    else:
+        btn = "0x04" if int(dy) > 0 else "0x05"   # ydotool wheel: 0x04 up, 0x05 down
+        for _ in range(abs(int(dy)) or 1):
+            _ydo("click", btn)
+            time.sleep(0.05)
+        r = {"scrolled": int(dy)}
+    _log_action("scroll", before, detail={"dy": int(dy)}, succeeded=True)
+    return r
+
+
+def _p_burst_click(x: int, y: int) -> dict:
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.click(x, y, "burst")
+    else:
+        _ydo("mousemove", "-a", str(int(x)), str(int(y)))
+        _ydo("click", "0xC0")
+        r = {"clicked": [int(x), int(y)], "mode": "burst"}
+    _log_action("click", before, coords=[int(x), int(y)], succeeded=True)
+    return r
+
+
 class GuiKeys(BaseModel):
     combo: str    # e.g. "ctrl+shift+t", "alt+f4", "f5", "esc"
 
@@ -598,24 +703,20 @@ def _send_keycodes(codes: list[int], hold_s: float = 0.08) -> None:
 
 @app.post("/gui/keys", dependencies=[Depends(auth)])
 def gui_keys(body: GuiKeys):
-    combo = [k.strip().lower() for k in body.combo.split("+") if k.strip()]
-    mods, keys = [], []
-    for k in combo:
-        if k in _MODS:
-            mods.append(_MODS[k])
-        elif k in _KEYCODES:
-            keys.append(_KEYCODES[k])
-        else:
-            raise HTTPException(400, f"unknown key: {k} (known mods: {sorted(_MODS)}; keys: {sorted(_KEYCODES)})")
-    if not keys:
-        raise HTTPException(400, "combo needs at least one non-modifier key")
-    _send_keycodes(mods + keys)
-    return {"sent": body.combo, "codes": mods + keys}
+    try:
+        return _key_combo(body.combo)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/gui/rawkeys", dependencies=[Depends(auth)])
 def gui_rawkeys(body: dict):
-    """Arbitrary evdev codes: {"codes": "29:1 12:1 12:0 29:0"} — full-power mode."""
+    """Arbitrary evdev codes: {"codes": "29:1 12:1 12:0 29:0"} — full-power mode.
+    Linux only (evdev); on Windows use /gui/keys with named combos."""
+    if _IS_WIN:
+        raise HTTPException(400, "rawkeys is Linux-only (raw evdev codes). "
+                                 "On Windows use /gui/keys with named combos, e.g. "
+                                 '{"combo":"ctrl+shift+t"}')
     codes = (body.get("codes") or "").split()
     if not codes:
         raise HTTPException(400, "pass codes like '29:1 12:1 12:0 29:0'")
@@ -652,17 +753,16 @@ class GuiClick(BaseModel):
 
 @app.post("/gui/type", dependencies=[Depends(auth)])
 def gui_type(body: GuiType):
-    _ydo("type", "--", body.text)
-    return {"typed": len(body.text)}
+    return _p_type(body.text)
 
 
 @app.post("/gui/click", dependencies=[Depends(auth)])
 def gui_click(body: GuiClick):
     # legacy burst click. If it ever silently no-ops on a Wayland desktop,
     # switch to /gui/click2 (slow) or /gui/safeclick (dock-proof). #G1/#G2
-    _ydo("mousemove", "-a", str(body.x), str(body.y))
-    _ydo("click", "0xC0")
-    return {"clicked": [body.x, body.y], "hint": "if the target ignores this, use /gui/click2 or /gui/safeclick"}
+    r = _p_burst_click(body.x, body.y)
+    r["hint"] = "if the target ignores this, use /gui/click2 or /gui/safeclick"
+    return r
 
 
 # ======================================================================
@@ -678,28 +778,46 @@ def gui_click(body: GuiClick):
 # ---------- shared pointer/keyboard primitives (no HTTP in here) ----------
 def _slow_click(x: int, y: int) -> dict:
     """Human-like: move → settle → press → hold → release. Defeats #G1."""
-    _ydo("mousemove", "-a", str(x), str(y))
-    time.sleep(0.25)
-    _ydo("key", f"{_BTN_LEFT}:1")
-    time.sleep(0.12)
-    _ydo("key", f"{_BTN_LEFT}:0")
-    return {"clicked": [x, y], "mode": "slow"}
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.click(x, y, "slow")
+    else:
+        _ydo("mousemove", "-a", str(x), str(y))
+        time.sleep(0.25)
+        _ydo("key", f"{_BTN_LEFT}:1")
+        time.sleep(0.12)
+        _ydo("key", f"{_BTN_LEFT}:0")
+        r = {"clicked": [x, y], "mode": "slow"}
+    _log_action("click", before, coords=[x, y], succeeded=True)
+    return r
 
 
 def _safe_click(x: int, y: int) -> dict:
-    """Dock-proof: park mid-screen so the GNOME dash retracts, then click. #G2."""
-    park_y = max(min(y - 140, 300), 60)
-    _ydo("mousemove", "-a", str(x), str(park_y))
-    time.sleep(1.2)
-    _ydo("mousemove", "-a", str(x), str(y))
-    time.sleep(0.25)
-    _ydo("key", f"{_BTN_LEFT}:1")
-    time.sleep(0.12)
-    _ydo("key", f"{_BTN_LEFT}:0")
-    return {"clicked": [x, y], "mode": "safe"}
+    """Dock-proof: park mid-screen so the GNOME dash retracts, then click. #G2.
+    Windows has no auto-hide dock stealing clicks, so a solid slow click is enough."""
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.click(x, y, "safe")
+    else:
+        park_y = max(min(y - 140, 300), 60)
+        _ydo("mousemove", "-a", str(x), str(park_y))
+        time.sleep(1.2)
+        _ydo("mousemove", "-a", str(x), str(y))
+        time.sleep(0.25)
+        _ydo("key", f"{_BTN_LEFT}:1")
+        time.sleep(0.12)
+        _ydo("key", f"{_BTN_LEFT}:0")
+        r = {"clicked": [x, y], "mode": "safe"}
+    _log_action("click", before, coords=[x, y], succeeded=True)
+    return r
 
 
 def _key_combo(combo: str) -> dict:
+    before = _fg_window()
+    if _IS_WIN and winmod:
+        r = winmod.key_combo(combo)   # raises ValueError on an unknown key
+        _log_action("key", before, detail={"combo": combo}, succeeded=True)
+        return r
     parts = [k.strip().lower() for k in combo.split("+") if k.strip()]
     mods, keys = [], []
     for k in parts:
@@ -708,10 +826,11 @@ def _key_combo(combo: str) -> dict:
         elif k in _KEYCODES:
             keys.append(_KEYCODES[k])
         else:
-            raise HTTPException(400, f"unknown key: {k} (mods: {sorted(_MODS)}; keys: {sorted(_KEYCODES)})")
+            raise ValueError(f"unknown key: {k} (mods: {sorted(_MODS)}; keys: {sorted(_KEYCODES)})")
     if not keys:
-        raise HTTPException(400, "combo needs at least one non-modifier key")
+        raise ValueError("combo needs at least one non-modifier key")
     _send_keycodes(mods + keys)
+    _log_action("key", before, detail={"combo": combo}, succeeded=True)
     return {"sent": combo, "codes": mods + keys}
 
 
@@ -743,8 +862,7 @@ def gui_batch(body: dict):
         t = time.time()
         try:
             if op == "move":
-                _ydo("mousemove", "-a", str(int(st["x"])), str(int(st["y"])))
-                r = {"moved": [int(st["x"]), int(st["y"])]}
+                r = _p_move(int(st["x"]), int(st["y"]))
             elif op == "click":
                 x, y = int(st["x"]), int(st["y"])
                 if st.get("safe"):
@@ -752,31 +870,25 @@ def gui_batch(body: dict):
                 elif st.get("slow", True):
                     r = _slow_click(x, y)
                 else:
-                    _ydo("mousemove", "-a", str(x), str(y))
-                    _ydo("click", "0xC0")
-                    r = {"clicked": [x, y], "mode": "burst"}
+                    r = _p_burst_click(x, y)
             elif op in ("key", "keys"):
                 r = _key_combo(str(st["combo"]))
             elif op == "rawkeys":
+                if _IS_WIN:
+                    raise ValueError("rawkeys is Linux-only; use a 'key' step with a named combo")
                 codes = str(st.get("codes", "")).split()
                 if not codes or not all(re.fullmatch(r"\d+:[01]", c) for c in codes):
                     raise ValueError("codes must look like '29:1 12:1 12:0 29:0'")
                 _ydo("key", *codes)
                 r = {"sent": codes}
             elif op == "type":
-                _ydo("type", "--", str(st.get("text", "")))
-                r = {"typed": len(str(st.get("text", "")))}
+                r = _p_type(str(st.get("text", "")))
             elif op == "sleep":
                 s = float(st.get("s", 0.4))
                 time.sleep(max(0.0, min(s, 30.0)))
                 r = {"slept": s}
             elif op == "scroll":
-                dy = int(st.get("dy", -1))     # ydotool wheel: 0x04 up, 0x05 down
-                btn = "0x04" if dy > 0 else "0x05"
-                for _ in range(abs(dy) or 1):
-                    _ydo("click", btn)
-                    time.sleep(0.05)
-                r = {"scrolled": dy}
+                r = _p_scroll(int(st.get("dy", -1)))
             elif op == "shot":
                 o = ShotOpts(**{k: v for k, v in st.items() if k in ShotOpts.model_fields})
                 blob, mime, meta = _capture(o)
@@ -994,11 +1106,280 @@ def ff_open(body: dict):
         mc.close()
 
 
+# ---------- 🪟 WINDOWS UI AUTOMATION — click by NAME, not pixels ----------
+# So an agent can press "OK" without screenshotting the whole screen and
+# guessing coordinates. Windows only; /shot + /gui/click stay as the
+# fallback for apps that expose no accessibility tree (games, custom UIs).
+def _require_uia():
+    if not _IS_WIN or not winmod:
+        raise HTTPException(400, "This endpoint is Windows-only (UI Automation / "
+                                 "window control). On Linux use /ff/* for browsers, "
+                                 "or /shot + /gui/click.")
+
+
+@app.post("/ui/elements", dependencies=[Depends(auth)])
+def ui_elements(body: dict | None = None):
+    """List controls of the foreground (or named) window as structured JSON.
+    {"window": "Save As", "max_elements": 200, "clickable_only": true}"""
+    _require_uia()
+    b = body or {}
+    try:
+        return winmod.ui_elements(window=b.get("window"),
+                                  max_elements=int(b.get("max_elements", 200)),
+                                  clickable_only=bool(b.get("clickable_only", False)))
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/ui/click", dependencies=[Depends(auth)])
+def ui_click(body: dict):
+    """Invoke a control by name/automation id — no coordinates.
+    {"name": "OK"}  or  {"automation_id": "okButton"}  (+ optional
+    "control_type": "Button", "window": "Dialog title")."""
+    _require_uia()
+    before = _fg_window()
+    label = body.get("name") or body.get("automation_id")
+    try:
+        r = winmod.ui_click(name=body.get("name"),
+                            automation_id=body.get("automation_id"),
+                            control_type=body.get("control_type"),
+                            window=body.get("window"))
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+    _log_action("ui_click", before, element=label,
+                control_type=body.get("control_type"),
+                found=r.get("ok"), succeeded=r.get("ok"),
+                detail={"via": r.get("via"), "why": r.get("why")})
+    return r
+
+
+@app.post("/ui/settext", dependencies=[Depends(auth)])
+def ui_settext(body: dict):
+    """Type into a named field without clicking it first.
+    {"name": "File name:", "text": "report.pdf"}"""
+    _require_uia()
+    if "text" not in body:
+        raise HTTPException(400, 'need {"text": "..."} plus "name" or "automation_id"')
+    before = _fg_window()
+    label = body.get("name") or body.get("automation_id")
+    try:
+        r = winmod.ui_set_text(text=str(body["text"]), name=body.get("name"),
+                               automation_id=body.get("automation_id"),
+                               window=body.get("window"))
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+    _log_action("ui_settext", before, element=label,
+                found=r.get("ok"), succeeded=r.get("ok"))
+    return r
+
+
+# ---------- 🪟 WINDOW ACCESS — list / focus / manage / wait / clipboard ----------
+@app.get("/win/list", dependencies=[Depends(auth)])
+def win_list(visible_only: bool = True):
+    """All open windows: title, process, pid, rect/size, which is focused."""
+    _require_uia()
+    return winmod.list_windows(visible_only=visible_only)
+
+
+@app.post("/win/focus", dependencies=[Depends(auth)])
+def win_focus(body: dict):
+    """Bring a window to the front. {"name": "Notepad"} or {"handle": 12345}."""
+    _require_uia()
+    return winmod.focus_window(name=body.get("name"), handle=body.get("handle"))
+
+
+@app.post("/win/manage", dependencies=[Depends(auth)])
+def win_manage(body: dict):
+    """Move/resize/minimize/maximize/restore/close a window.
+    {"action":"move","name":"Notepad","x":0,"y":0,"w":900,"h":600}
+    action: minimize|maximize|restore|show|hide|close|move|resize."""
+    _require_uia()
+    action = str(body.get("action") or "")
+    if not action:
+        raise HTTPException(400, 'need {"action": "..."}')
+    return winmod.manage_window(action, name=body.get("name"), handle=body.get("handle"),
+                                x=body.get("x"), y=body.get("y"),
+                                w=body.get("w"), h=body.get("h"))
+
+
+@app.post("/win/tree", dependencies=[Depends(auth)])
+def win_tree(body: dict | None = None):
+    """Full accessibility tree of a window as structured JSON — read this
+    instead of a screenshot. {"window": "Save As", "max_elements": 400}."""
+    _require_uia()
+    b = body or {}
+    try:
+        return winmod.accessibility_tree(window=b.get("window"),
+                                         max_elements=int(b.get("max_elements", 400)))
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/win/wait", dependencies=[Depends(auth)])
+def win_wait(body: dict):
+    """Wait for a window or an element. {"window":"Save As","timeout":15} or
+    {"element":"OK","enabled":true,"window":"Save As","timeout":10}."""
+    _require_uia()
+    timeout = float(body.get("timeout", 15))
+    if body.get("element") or body.get("automation_id"):
+        try:
+            return winmod.wait_for_element(name=body.get("element"),
+                                           automation_id=body.get("automation_id"),
+                                           window=body.get("window"),
+                                           enabled=bool(body.get("enabled", False)),
+                                           timeout=timeout)
+        except RuntimeError as e:
+            raise HTTPException(500, str(e))
+    if body.get("window"):
+        return winmod.wait_for_window(body["window"], timeout=timeout)
+    raise HTTPException(400, 'need {"window": ...} or {"element": ...}')
+
+
+@app.post("/win/launch", dependencies=[Depends(auth)])
+def win_launch(body: dict):
+    """Launch an app and wait for its window. {"target":"notepad","window":"Notepad","timeout":20}."""
+    _require_uia()
+    target = str(body.get("target") or "")
+    if not target:
+        raise HTTPException(400, 'need {"target": "app name or path"}')
+    return winmod.launch_and_wait(target, window=body.get("window"),
+                                  timeout=float(body.get("timeout", 20)))
+
+
+@app.post("/win/shot", dependencies=[Depends(auth)])
+def win_shot(body: dict):
+    """Screenshot ONE window (base64), not the whole screen.
+    {"name":"Notepad"} or {"handle":12345}."""
+    _require_uia()
+    dest = Path(tempfile.gettempdir()) / f"winshot_{int(time.time()*1000)}.png"
+    r = winmod.screenshot_window(dest, name=body.get("name"), handle=body.get("handle"))
+    if not r.get("ok"):
+        return r
+    import base64 as _b64
+    blob = dest.read_bytes()
+    return {"ok": True, "handle": r.get("handle"), "rect": r.get("rect"),
+            "bytes": len(blob), "mime": "image/png",
+            "b64": _b64.b64encode(blob).decode()}
+
+
+@app.get("/clipboard", dependencies=[Depends(auth)])
+def clipboard_read():
+    """Read the clipboard text."""
+    _require_uia()
+    return {"text": winmod.clipboard_get()}
+
+
+@app.post("/clipboard", dependencies=[Depends(auth)])
+def clipboard_write(body: dict):
+    """Set the clipboard text. {"text": "..."}."""
+    _require_uia()
+    ok = winmod.copy_to_clipboard(str(body.get("text", "")))
+    return {"ok": ok}
+
+
+# ---------- 🧠 RECALL STORE — the agent's memory of past interactions ----------
+# A local SQLite history (NOT machine learning): the bridge records every GUI
+# and UIA action; the agent queries it to recall where a control was and
+# whether an action worked last time, then does its own learning from that.
+@app.post("/mem/log", dependencies=[Depends(auth)])
+def mem_log(body: dict):
+    """Append an interaction the agent wants remembered.
+    {"action":"click","window":"Save As","element":"OK","succeeded":true}"""
+    if not ilog:
+        raise HTTPException(500, "interaction log unavailable")
+    action = str(body.get("action") or "").strip()
+    if not action:
+        raise HTTPException(400, 'need {"action": "..."}')
+    return ilog.record(action, window=body.get("window"), element=body.get("element"),
+                       control_type=body.get("control_type"), coords=body.get("coords"),
+                       found=body.get("found"), succeeded=body.get("succeeded"),
+                       window_changed=body.get("window_changed"),
+                       detail=body.get("detail"))
+
+
+@app.get("/mem/query", dependencies=[Depends(auth)])
+def mem_query(window: str | None = None, element: str | None = None,
+              action: str | None = None, limit: int = 100):
+    """Recall past interactions, e.g. ?window=Save As&element=OK — tells the
+    agent where the OK button was and whether clicking it worked before."""
+    if not ilog:
+        raise HTTPException(500, "interaction log unavailable")
+    return {"interactions": ilog.query(window=window, element=element,
+                                       action=action, limit=limit)}
+
+
+@app.get("/mem/summary", dependencies=[Depends(auth)])
+def mem_summary(window: str | None = None, limit: int = 50):
+    """Per element+window success rate: 'did clicking this usually work?'."""
+    if not ilog:
+        raise HTTPException(500, "interaction log unavailable")
+    return {"summary": ilog.success_summary(window=window, limit=limit)}
+
+
+# ---------- 🟢 LIVE ACTIVITY — 'is the agent doing something right now?' ----------
+@app.get("/activity", dependencies=[Depends(auth)])
+def activity(window_s: float = 3.0):
+    """Active = an action happened within the last `window_s` seconds. Powers the
+    dashboard status dot and the floating desktop indicator."""
+    age = time.time() - (LAST_ACTION["ts"] or 0)
+    return {"active": LAST_ACTION["ts"] > 0 and age <= window_s,
+            "last_action": LAST_ACTION["action"], "last_target": LAST_ACTION["target"],
+            "age_s": round(age, 2) if LAST_ACTION["ts"] else None}
+
+
+@app.get("/setup/overlay", dependencies=[Depends(auth)])
+def overlay_get():
+    """Is the floating desktop indicator enabled? (default on)."""
+    return {"enabled": not _OVERLAY_OFF_FLAG.exists()}
+
+
+@app.post("/setup/overlay", dependencies=[Depends(auth)])
+def overlay_set(body: dict):
+    """Turn the floating desktop indicator on/off. {"enabled": false} hides it."""
+    enabled = bool(body.get("enabled", True))
+    try:
+        if enabled:
+            _OVERLAY_OFF_FLAG.unlink(missing_ok=True)
+        else:
+            _OVERLAY_OFF_FLAG.parent.mkdir(parents=True, exist_ok=True)
+            _OVERLAY_OFF_FLAG.write_text("off", encoding="utf-8")
+    except Exception as e:
+        raise HTTPException(500, f"could not update overlay flag: {e}")
+    return {"enabled": enabled}
+
+
+# ---------- 🖥 LOCAL WEB DASHBOARD (the user-friendly UI) ----------
+from fastapi.responses import HTMLResponse, RedirectResponse  # noqa: E402
+try:
+    import dashboard as _dashboard
+except Exception as _dexc:  # pragma: no cover
+    print(f"[warn] dashboard import failed: {_dexc}")
+    _dashboard = None
+
+
+@app.get("/", include_in_schema=False)
+def _root():
+    return RedirectResponse(url="/ui")
+
+
+@app.get("/ui", include_in_schema=False)
+def dashboard_page():
+    """The dashboard HTML (no token in the URL path). The page reads the token
+    from its URL #fragment, which the browser never sends to the server."""
+    if not _dashboard:
+        return HTMLResponse("<h1>dashboard unavailable</h1>", status_code=500)
+    return HTMLResponse(_dashboard.HTML)
+
+
 # ---------- 🛡 BLAST RADIUS GUARD ----------
 # We killed our own tunnel once with a broad pkill (ISSUES.md #S6).
 # These commands are refused unless force=true.
-_GUARD_CRITICAL = ("cloudflared", "agent-tunnel", "agent-bridge", "bridge_v3")
-_GUARD_VERB = re.compile(r"\b(pkill|killall|kill|systemctl|systemd-run|sudo\s+kill)\b")
+_GUARD_CRITICAL = ("cloudflared", "agent-tunnel", "agent-bridge", "bridge_v3",
+                   "launcher_win")
+# Linux verbs + Windows verbs (taskkill, Stop-Process, Stop-Service, tskill).
+_GUARD_VERB = re.compile(
+    r"(?i)\b(pkill|killall|kill|systemctl|systemd-run|sudo\s+kill"
+    r"|taskkill|tskill|stop-process|stop-service|spps)\b")
 
 
 def _blast_guard(cmd: str) -> str | None:
@@ -1021,6 +1402,8 @@ def safe_kill(body: dict):
         raise HTTPException(400, 'need {"name": "firefox"}')
     if any(n in name.lower() for n in _GUARD_CRITICAL):
         raise HTTPException(403, f"{name!r} is critical to the remote session — refusing.")
+    if _IS_WIN and winmod:
+        return winmod.kill_app(name)
     r = subprocess.run(["pkill", "-x", name], capture_output=True, text=True, timeout=10)
     alive = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True, timeout=10)
     return {"killed": name, "rc": r.returncode,
@@ -1030,10 +1413,12 @@ def safe_kill(body: dict):
 
 # ---------- 🩺 ONE-CALL STATUS ----------
 STARTED = time.time()
-BRIDGE_VERSION = "3.2"
+BRIDGE_VERSION = "3.3"
 
 
 def _tunnel_url() -> str | None:
+    if _IS_WIN and winmod:
+        return winmod.tunnel_url()   # launcher writes the live URL to a file
     try:
         r = subprocess.run(["journalctl", "--user", "-u", "agent-tunnel", "-n", "200", "--no-pager"],
                            capture_output=True, text=True, timeout=5)
@@ -1056,11 +1441,18 @@ def status():
         except Exception as e:
             out[key] = f"ERR: {type(e).__name__}: {e}"
 
+    out["platform"] = "windows" if _IS_WIN else platform.system().lower()
+    if _IS_WIN and winmod:
+        out["admin"] = winmod.is_admin()
     _probe("tunnel_url", _tunnel_url)
-    _probe("ydotoold", lambda: subprocess.run(["pgrep", "-x", "ydotoold"],
-                                              capture_output=True, timeout=3).returncode == 0)
-    _probe("firefox", lambda: subprocess.run(["pgrep", "-x", "firefox"],
-                                             capture_output=True, timeout=3).returncode == 0)
+    if _IS_WIN:
+        out["ydotoold"] = "n/a (Windows uses SendInput)"
+        _probe("firefox", lambda: winmod.proc_running("firefox.exe"))
+    else:
+        _probe("ydotoold", lambda: subprocess.run(["pgrep", "-x", "ydotoold"],
+                                                  capture_output=True, timeout=3).returncode == 0)
+        _probe("firefox", lambda: subprocess.run(["pgrep", "-x", "firefox"],
+                                                 capture_output=True, timeout=3).returncode == 0)
     _probe("disk_free_gb", lambda: round(shutil.disk_usage(str(Path.home())).free / 2 ** 30, 1))
 
     def _ff_count():
@@ -1080,7 +1472,7 @@ def status():
 # ======================================================================
 class InstallBody(BaseModel):
     package: str
-    manager: str = "pip"   # pip | apt | snap
+    manager: str = "pip"   # Linux: pip | apt | snap   Windows: winget | pip
 
 
 @app.post("/install", dependencies=[Depends(auth)])
@@ -1089,6 +1481,15 @@ def install_pkg(body: InstallBody):
     pkg = body.package.strip()
     if not pkg:
         raise HTTPException(400, "empty package")
+    if _IS_WIN and winmod:
+        # apt/snap have no Windows equivalent -> winget; pip only outside the exe.
+        try:
+            cmd = winmod.install_cmd(pkg, body.manager)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return jobs_start(JobStart(command=cmd)) | {
+            "note": "winget background job — poll it. winget elevates on its own "
+                    "when the package needs admin."}
     if body.manager == "pip":
         cmd = f"{sys.executable} -m pip install {pkg}"
     elif body.manager == "apt":
@@ -1205,15 +1606,30 @@ def _crontab_write(tab: str) -> None:
 
 @app.get("/cron", dependencies=[Depends(auth)])
 def cron_list():
+    if _IS_WIN and winmod:
+        return winmod.cron_list()
     return {"crontab": _crontab_read()}
 
 
 class CronLine(BaseModel):
-    line: str
+    # Linux: pass a raw crontab line. Windows: pass name/schedule/command/time.
+    line: str | None = None
+    name: str | None = None
+    schedule: str | None = None       # MINUTE|HOURLY|DAILY|WEEKLY|ONLOGON|ONSTART
+    command: str | None = None
+    time: str | None = None           # HH:MM for DAILY/WEEKLY
 
 
 @app.post("/cron/add", dependencies=[Depends(auth)])
 def cron_add(body: CronLine):
+    if _IS_WIN and winmod:
+        try:
+            return winmod.cron_add(name=body.name, schedule=body.schedule or "DAILY",
+                                   command=body.command, time_of_day=body.time)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e))
+    if not body.line:
+        raise HTTPException(400, 'need {"line": "<crontab line>"}')
     tab = _crontab_read()
     new = (tab.rstrip("\n") + "\n" if tab.strip() else "") + body.line + "\n"
     _crontab_write(new)
@@ -1222,15 +1638,54 @@ def cron_add(body: CronLine):
 
 @app.post("/cron/remove", dependencies=[Depends(auth)])
 def cron_remove(body: CronLine):
+    if _IS_WIN and winmod:
+        if not body.name:
+            raise HTTPException(400, 'need {"name": "<task name>"}')
+        try:
+            return winmod.cron_remove(body.name)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e))
+    if not body.line:
+        raise HTTPException(400, 'need {"line": "<substring to remove>"}')
     kept = [l for l in _crontab_read().splitlines() if body.line not in l]
     _crontab_write("\n".join(kept) + "\n")
     return {"crontab": _crontab_read()}
 
 
+# ---------- 🪟 WINDOWS SETUP — security pages + optional elevated autostart ----------
+# These open Settings pages and create a logon task. They NEVER disable or
+# bypass Defender, SmartScreen, UAC or any security control.
+@app.post("/setup/security", dependencies=[Depends(auth)])
+def setup_security(body: dict | None = None):
+    """Open the Windows security Settings pages for the user to toggle
+    themselves, and return a checklist with the folder path. Changes nothing."""
+    if not _IS_WIN or not winmod:
+        raise HTTPException(400, "Windows only.")
+    which = (body or {}).get("pages")
+    return winmod.open_security_pages(which)
+
+
+@app.post("/setup/autostart", dependencies=[Depends(auth)])
+def setup_autostart(body: dict | None = None):
+    """Create a logon scheduled task so the bridge starts when the user logs in.
+    {"admin": true} runs it with highest privileges (one-time UAC consent, done
+    by the user). {"remove": true} deletes the task."""
+    if not _IS_WIN or not winmod:
+        raise HTTPException(400, "Windows only.")
+    b = body or {}
+    if b.get("remove"):
+        return winmod.remove_run_at_login()
+    try:
+        return winmod.install_run_at_login(admin=bool(b.get("admin", True)))
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "server": f"local-system-bridge v{BRIDGE_VERSION}",
-            "hot_tools": list(_HOT_TOOLS), "sessions": list(_SHELLS)}
+    # Unauthenticated — keep it minimal. Tool names and shell sessions live
+    # behind /status (which requires the token).
+    return {"ok": True, "server": "local-system-bridge"}
 
 
 @app.get("/system-info", dependencies=[Depends(auth)])
@@ -1265,15 +1720,22 @@ def run(body: RunBody):
 # ======================================================================
 if __name__ == "__main__":
     src = "BRIDGE_TOKEN env" if os.environ.get("BRIDGE_TOKEN") else "random per start"
+    plat = "Windows" if _IS_WIN else platform.system()
     print("=" * 66)
-    print(f"  local-system-bridge v{BRIDGE_VERSION} · god mode (Wayland-hardened + speed layer)")
+    print(f"  local-system-bridge v{BRIDGE_VERSION} · god mode ({plat})")
     print(f"  TOKEN ({src}): {TOKEN}")
-    print("  shells (multi) · jobs · files · Wayland screenshot/shot · cron")
-    print("  GUI: open/click/click2/safeclick/type/keys/rawkeys · /gui/batch")
+    print("  shells (multi) · jobs · files · screenshot/shot · cron/schtasks")
+    print("  GUI: open/click/click2/safeclick/type/keys · /gui/batch")
+    if _IS_WIN:
+        print("  UIA: /ui/elements /ui/click /ui/settext  (click by NAME, no pixels)")
     print("  FF : /ff/tabs /ff/click /ff/close /ff/js  (Marionette, no pixels)")
-    print("  INFO: /status (tunnel url, tabs, daemons) · /safe-kill · /tools/add")
+    print("  MEM: /mem/log /mem/query /mem/summary  (local recall store)")
+    print("  INFO: /status · /safe-kill · /tools/add")
+    if _IS_WIN:
+        print("  SETUP: /setup/security /setup/autostart  (opens pages; disables nothing)")
     print("  audit log:", AUDIT_LOG)
-    print("  tunnel: cloudflared tunnel --url http://127.0.0.1:8765")
+    if not _IS_WIN:
+        print("  tunnel: cloudflared tunnel --url http://127.0.0.1:8765")
     print("  READ ISSUES.md FIRST — it encodes a full day of debugging pain.")
     print("=" * 66)
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

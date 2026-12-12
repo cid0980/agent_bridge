@@ -6,18 +6,28 @@ fastapi>=0.162      # tested: 0.162.0 (2026)
 uvicorn>=0.54       # tested: 0.54.0 (2026)
 
 # v2/v3 extras
-pexpect>=4.9        # persistent interactive shells
-mss>=10.0           # X11 screenshot fallback (black frame on Wayland — see ISSUES.md #W1)
+pexpect>=4.9        # persistent interactive shells (Windows uses PopenSpawn)
+mss>=10.0           # screenshots: X11 fallback on Linux (#W1); PRIMARY path on Windows
 
 # v3.2 speed layer: crop / downscale / JPEG before sending a frame.
 # Without it /shot still works, but always sends a full PNG.
 pillow>=12.0        # tested: 12.3.0 (2026)
 
-# nice-to-have system stats inside the venv
+# nice-to-have system stats + Windows process lookups
 psutil>=7.0
+
+# ==============================================================================
+# WINDOWS EXTRAS (v3.3) — pure pip, bundle into the one exe. Skipped on Linux
+# via PEP 508 markers, so `pip install -r requirements.txt` still works there.
+#   uiautomation → act on controls by NAME (/ui/*, /win/tree, /win/wait).
+#                  Pulls comtypes. Input/screenshot/clipboard/windows use the
+#                  built-in ctypes Win32 API, so they need nothing extra.
+# ==============================================================================
+uiautomation>=2.0 ; sys_platform == "win32"
 
 # ==============================================================================
 # LINUX GUI EXTRAS — system packages, NOT pip (install.sh takes care of these):
 #   ydotool      → pointer & keyboard injection (/gui/* endpoints need ydotoold)
 #   python3-gi   → Wayland portal screenshots (tools_linux/portal_shot.py)
+# On Windows none of these apply — SendInput + mss replace them.
 # ==============================================================================

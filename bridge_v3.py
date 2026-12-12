@@ -271,75 +271,86 @@ def _record_error(rid: str, method: str, target: str, exc: BaseException) -> Non
         pass
 
 
-# ---------- 🔐 bad-token throttling (#AUTH1) ----------
-# 10 wrong tokens from one IP within 10 minutes → that IP gets 429 for 60 s,
-# doubling on every repeat (max 15 min). While locked, requests are counted,
-# not logged one by one — so junk can't flood real entries out of the
-# rotating audit log.
+# ---------- 🔐 wrong-token slowdown (#AUTH1, reworked for #AUTH2) ----------
+# A wrong token is answered with 401 after a short delay that grows with that
+# source's recent failures: 250 ms, 500 ms, 1 s, then 2 s each. A CORRECT
+# token is NEVER delayed or refused — v3.4.0 locked the whole address out,
+# and since many people can share one address (an agent sandbox's egress,
+# NAT, a phone network) anyone could lock the real owner out with 10 junk
+# requests (#AUTH2). The token is 192 random bits, so guessing it is hopeless
+# anyway; the delay only makes junk traffic cheap for us and slow for them.
+#
+# Logging: each source's first 10 wrong tokens per 10 minutes get a DENY line,
+# and at most 20 DENY lines per minute overall; the rest are counted and
+# written as one summary line per minute — so junk can't flood real entries
+# out of the rotating audit log.
 _AUTH_LOCK = threading.Lock()
 _AUTH_FAILS: dict[str, dict] = {}
-_AUTH_MAX_FAILS = 10
-_AUTH_WINDOW = 600.0
-_AUTH_STATS = {"failed": 0, "throttled": 0, "lockouts": 0}
+_AUTH_WINDOW = 600.0          # failures counted over the last 10 minutes
+_TARPIT_BASE = 0.25           # first wrong token waits 250 ms ...
+_TARPIT_MAX = 2.0             # ... doubling up to 2 s
+_TARPIT_SLOTS = 256           # at most this many delayed answers at once
+_TARPIT_ACTIVE = {"n": 0}
+_DENY_LOG_PER_SOURCE = 10
+_DENY_LOG_PER_MIN = 20
+_DENY_BUDGET = {"minute": 0, "used": 0, "suppressed": collections.Counter()}
+_AUTH_STATS = {"failed": 0, "delayed_s": 0.0, "log_suppressed": 0}
 
 
-def _auth_locked(ip: str) -> float:
-    """Seconds left on this IP's lockout (0 = not locked)."""
-    with _AUTH_LOCK:
-        st = _AUTH_FAILS.get(ip)
-        if st and st["until"] > time.time():
-            st["suppressed"] += 1
-            _AUTH_STATS["throttled"] += 1
-            return st["until"] - time.time()
-    return 0.0
-
-
-def _auth_failed(ip: str) -> str | None:
-    """Count one bad token. Returns a log note when this starts a lockout."""
+def _auth_failed(ip: str) -> tuple[float, bool, str | None]:
+    """Count one wrong token from `ip`.
+    -> (delay seconds, write a DENY line?, summary line to write first or None)"""
     now = time.time()
     with _AUTH_LOCK:
         _AUTH_STATS["failed"] += 1
-        if len(_AUTH_FAILS) > 5000:          # forget stale IPs
+        if len(_AUTH_FAILS) > 5000:          # forget stale sources
             for k in [k for k, v in _AUTH_FAILS.items() if now - v["last"] > 3600]:
                 _AUTH_FAILS.pop(k, None)
-        st = _AUTH_FAILS.setdefault(ip, {"times": [], "until": 0.0, "level": 0,
-                                         "suppressed": 0, "last": now, "total": 0})
+        st = _AUTH_FAILS.setdefault(ip, {"times": collections.deque(maxlen=64),
+                                         "last": now, "total": 0})
         st["last"] = now
         st["total"] += 1
-        st["times"] = [t for t in st["times"] if now - t < _AUTH_WINDOW] + [now]
-        if len(st["times"]) >= _AUTH_MAX_FAILS:
-            st["level"] += 1
-            secs = min(60 * 2 ** (st["level"] - 1), 900)
-            st["until"] = now + secs
-            st["times"] = []
-            _AUTH_STATS["lockouts"] += 1
-            return (f"{_AUTH_MAX_FAILS} wrong tokens in {int(_AUTH_WINDOW / 60)} min — "
-                    f"refusing {ip} for {secs}s (lockout #{st['level']})")
-    return None
-
-
-def _auth_ok(ip: str) -> int:
-    """A good token clears the counter; returns how many were suppressed."""
-    with _AUTH_LOCK:
-        st = _AUTH_FAILS.get(ip)
-        if not st:
-            return 0
-        n = st["suppressed"]
-        st["suppressed"] = 0
-        st["times"] = []
-        return n
+        while st["times"] and now - st["times"][0] > _AUTH_WINDOW:
+            st["times"].popleft()
+        st["times"].append(now)
+        recent = len(st["times"])
+        delay = min(_TARPIT_BASE * 2 ** (recent - 1), _TARPIT_MAX)
+        if _TARPIT_ACTIVE["n"] >= _TARPIT_SLOTS:   # don't let delays pile up
+            delay = 0.0
+        # --- how much of this to log ---
+        summary = None
+        minute = int(now // 60)
+        b = _DENY_BUDGET
+        if minute != b["minute"]:
+            if b["suppressed"]:
+                parts = ", ".join(f"{k} x{n}" for k, n in b["suppressed"].most_common(10))
+                summary = (f"DENY-SUMMARY {sum(b['suppressed'].values())} more wrong-token "
+                           f"requests in the previous minute(s), not logged one by one: {parts}")
+            b.update(minute=minute, used=0, suppressed=collections.Counter())
+        log_it = recent <= _DENY_LOG_PER_SOURCE and b["used"] < _DENY_LOG_PER_MIN
+        if log_it:
+            b["used"] += 1
+        else:
+            b["suppressed"][ip] += 1
+            _AUTH_STATS["log_suppressed"] += 1
+        _AUTH_STATS["delayed_s"] = round(_AUTH_STATS["delayed_s"] + delay, 2)
+    return delay, log_it, summary
 
 
 def _auth_summary() -> dict:
     now = time.time()
     with _AUTH_LOCK:
+        recent = {k: sum(1 for t in v["times"] if now - t < _AUTH_WINDOW)
+                  for k, v in _AUTH_FAILS.items()}
         return {**_AUTH_STATS,
                 "failed_last_hour": sum(v["total"] for v in _AUTH_FAILS.values()
                                         if now - v["last"] < 3600),
                 "ips_last_hour": sorted(k for k, v in _AUTH_FAILS.items()
                                         if now - v["last"] < 3600)[:20],
-                "locked": {k: int(v["until"] - now) for k, v in _AUTH_FAILS.items()
-                           if v["until"] > now}}
+                # sources whose next wrong token would wait the full 2 s
+                "slowed": sorted(k for k, n in recent.items()
+                                 if _TARPIT_BASE * 2 ** n >= _TARPIT_MAX)[:20],
+                "policy": "wrong token: 401 after 0.25-2 s; correct token: never delayed"}
 
 
 def _release_memory() -> None:
@@ -384,29 +395,27 @@ async def _audit(request: Request, call_next):
     clen = request.headers.get("content-length")
     public = path in _PUBLIC_PATHS
 
-    # ---- 1. throttle + token check BEFORE touching the body (#X2/#AUTH1) ----
+    # ---- 1. token check BEFORE touching the body (#X2). A correct token is
+    #         never delayed or refused; a wrong one waits 0.25-2 s (#AUTH2). ----
     if not public:
-        left = _auth_locked(ip)
-        if left:
-            return JSONResponse(status_code=429, headers={"Retry-After": str(int(left) + 1),
-                                                          "X-Request-Id": rid},
-                                content={"detail": "too many wrong tokens from this address",
-                                         "retry_after_s": int(left) + 1})
         token_ok = secrets.compare_digest(request.headers.get("x-bridge-token", ""), TOKEN)
         if not token_ok:
-            note = _auth_failed(ip)
-            _audit_write(f"{_ts(t0)} [{rid}] DENY {method} {target} from={ip} via={via} "
-                         f"auth=NO body={clen or 0}B(not read)")
-            alog.warning("DENY %s %s from=%s (wrong or missing token)", method, path, ip)
-            if note:
-                _audit_write(f"{_ts()} [{rid}] LOCKOUT {note}", sync=True)
-                alog.warning("LOCKOUT %s", note)
+            delay, log_it, summary = _auth_failed(ip)
+            if summary:
+                _audit_write(f"{_ts()} [{rid}] {summary}")
+                alog.warning(summary)
+            if log_it:
+                _audit_write(f"{_ts(t0)} [{rid}] DENY {method} {target} from={ip} via={via} "
+                             f"auth=NO body={clen or 0}B(not read) delay={int(delay * 1000)}ms")
+                alog.warning("DENY %s %s from=%s (wrong or missing token)", method, path, ip)
+            if delay:
+                _TARPIT_ACTIVE["n"] += 1
+                try:
+                    await asyncio.sleep(delay)
+                finally:
+                    _TARPIT_ACTIVE["n"] -= 1
             return JSONResponse(status_code=401, content={"detail": "invalid token"},
                                 headers={"X-Request-Id": rid})
-        suppressed = _auth_ok(ip)
-        if suppressed:
-            _audit_write(f"{_ts()} [{rid}] NOTE {suppressed} requests from {ip} were refused "
-                         f"with 429 during a lockout (not logged one by one)")
     token_ok = not public or secrets.compare_digest(request.headers.get("x-bridge-token", ""),
                                                     TOKEN)
 

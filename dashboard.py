@@ -288,9 +288,10 @@ async function loadStatus(){
   const be=$("bannerErr");
   if(s.recent_errors){be.textContent=s.recent_errors+" server error(s) since start — details under “Server errors”.";be.classList.remove("hide")}else be.classList.add("hide");
   const sec=(s.security||{}), bad=(sec.bad_tokens||{}), bs=$("bannerSec");
-  if(bad.failed_last_hour){const locked=Object.keys(bad.locked||{});
+  if(bad.failed_last_hour){const slowed=bad.slowed||[];
     bs.textContent="🔐 "+bad.failed_last_hour+" request(s) with a WRONG token in the last hour from "+(bad.ips_last_hour||[]).join(", ")+
-      (locked.length?" — blocked right now: "+locked.join(", "):"")+". If that isn't you, restart the bridge to get a new URL, and check the audit log.";
+      (slowed.length?" — being slowed down (2 s per wrong try): "+slowed.join(", "):"")+
+      ". The right token always still works. If the wrong tries aren't yours, restart the bridge to get a new URL, and check the audit log.";
     bs.classList.remove("hide")}else bs.classList.add("hide");
   const hot=Object.keys(sec.hot_tools_rejected||{}), bh=$("bannerHot");
   if(hot.length){bh.textContent="⚠ hot_tools.json had entries that were NOT saved by /tools/add on this PC, so they were not run: "+hot.join(", ")+" (see audit log).";bh.classList.remove("hide")}else bh.classList.add("hide");

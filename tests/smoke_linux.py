@@ -162,14 +162,33 @@ check("bad token -> 401 without reading body", r.status_code == 401 and _t.time(
 audit = c.get("/admin/audit?lines=20", headers=H).json()["lines"]
 check("DENY line: no body stored", any("DENY POST /run from=203.0.113.9" in l and "not read" in l for l in audit)
       and not any("AAAA" in l for l in audit), audit[-3:])
-codes = [c.get("/status", headers=EV).status_code for _ in range(12)]
-check("10 bad tokens -> 429 lockout", codes[:9] == [401] * 9 and codes[-1] == 429, codes)
+# #AUTH2: wrong tokens are slowed (250 ms .. 2 s), a correct token is NEVER refused
+times = []
+EV2 = {**EV, "cf-connecting-ip": "198.51.100.44"}      # fresh address
+for _ in range(5):
+    t = _t.time()
+    code = c.get("/status", headers=EV2).status_code
+    times.append((code, round(_t.time() - t, 2)))
+check("wrong tokens -> 401 after 0.25/0.5/1/2/2 s", [x[0] for x in times] == [401] * 5
+      and 0.2 <= times[0][1] < 0.5 and 0.45 <= times[1][1] < 0.8 and 0.95 <= times[2][1] < 1.4
+      and all(1.95 <= x[1] < 2.5 for x in times[3:]), times)
+b._TARPIT_BASE, b._TARPIT_MAX = 0.001, 0.002          # speed the rest of the test up
+codes = [c.get("/status", headers=EV).status_code for _ in range(40)]
+check("never 429, even after 45 wrong tokens", set(codes) == {401}, set(codes))
+t = _t.time()
 r = c.get("/status", headers={**EV, "X-Bridge-Token": "t0k"})
-check("lockout also blocks the right token from that IP", r.status_code == 429 and r.headers.get("retry-after"), r.status_code)
-check("other IPs unaffected", c.get("/status", headers=H).status_code == 200)
+check("#AUTH2 correct token from the SAME address works at once", r.status_code == 200 and _t.time() - t < 0.5,
+      (r.status_code, _t.time() - t))
 st = c.get("/status", headers=H).json()
-check("/status shows bad-token stats", st["security"]["bad_tokens"]["lockouts"] >= 1
-      and "203.0.113.9" in st["security"]["bad_tokens"]["locked"], st["security"])
+check("/status shows wrong-token stats", st["security"]["bad_tokens"]["failed"] >= 45
+      and "203.0.113.9" in st["security"]["bad_tokens"]["ips_last_hour"], st["security"])
+deny = [l for l in Path(b.AUDIT_LOG).read_text().splitlines() if "DENY " in l and "203.0.113.9" in l]
+check("DENY lines capped per source (junk can't flood the log)", len(deny) <= 11, len(deny))
+b._DENY_BUDGET["minute"] -= 1                         # pretend a minute passed
+c.get("/status", headers=EV)
+raw = Path(b.AUDIT_LOG).read_text()
+check("suppressed wrong tokens summarised", "DENY-SUMMARY" in raw and "203.0.113.9 x" in raw, raw[-400:])
+b._TARPIT_BASE, b._TARPIT_MAX = 0.25, 2.0
 r = c.get("/openapi.json")
 check("/openapi.json needs the token", r.status_code == 401)
 spec = c.get("/openapi.json", headers=H).json()

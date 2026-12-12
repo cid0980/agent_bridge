@@ -57,7 +57,7 @@ exe = EXE(
     strip=False,
     upx=False,
     runtime_tmpdir=None,
-    console=False,          # windowed: the dashboard + floating circle ARE the UI
+    console=True,           # console: shows the URL/token block and any startup error
     disable_windowed_traceback=False,
     icon=None,
 )

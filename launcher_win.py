@@ -1,27 +1,28 @@
 """
 launcher_win.py — the Windows entry point (what the one exe runs)
 =================================================================
-Goal: as close to one click as possible. Double-click the exe and it:
+Double-click the exe and it:
 
-  1. loads or creates a saved token in %APPDATA%\\agent-bridge\\token
-     (so the token is stable across restarts — not random each launch),
-  2. starts the bridge (uvicorn) on 127.0.0.1:8765 in a background thread,
-  3. starts cloudflared (bundled in the exe, or found on PATH, or offers
-     to winget-install it) and reads the public https URL it prints,
-  4. prints the URL + token in one clear block and copies it to the
-     clipboard, ready to paste into the arena,
-  5. offers two optional one-time setups: open the Windows security pages,
-     and "run at login (as admin)". Both are the USER's choice; the bridge
-     never disables or bypasses a security control.
+  1. loads or creates a stable token in %APPDATA%\\agent-bridge\\token,
+  2. starts the bridge (uvicorn) on 127.0.0.1:8765 (next free port if busy),
+  3. WAITS until that port actually accepts connections before doing anything
+     else — if the server fails to start, it does NOT open the browser; it
+     shows the error and keeps the window open,
+  4. starts cloudflared (bundled / PATH / winget) and reads the public URL,
+  5. prints URL + token in one block and copies it to the clipboard,
+  6. shows a tiny always-on-top "agent working" circle.
 
-Then it stays running with a tiny status console (and a tray icon if the
-optional `pystray`+`Pillow` are present). Ctrl+C or the tray "Quit" stops it.
+Everything is written to a log file next to the exe (agent_bridge.log) so a
+failed run can be diagnosed. The exe is built as a CONSOLE app so you can see
+the URL/token and any error on screen.
 
+The bridge NEVER disables or bypasses a Windows security control.
 PyInstaller builds this file into agent_bridge.exe (see agent_bridge.spec).
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 # Make bundled sibling modules importable both frozen and from source.
@@ -45,8 +47,45 @@ TOKEN_FILE = APP_DIR / "token"
 TUNNEL_URL_FILE = APP_DIR / "tunnel.url"
 OVERLAY_OFF_FLAG = APP_DIR / "overlay.off"
 
-HOST, PORT = "127.0.0.1", 8765
+HOST = "127.0.0.1"
+PORT = 8765                      # may be bumped to a free port at startup
 _URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+# Set once the uvicorn thread either binds or dies, so main() can react.
+SERVER_READY = threading.Event()
+SERVER_ERROR = {"exc": None, "trace": ""}
+
+log = logging.getLogger("agent-bridge")
+
+
+# ---------------------------------------------------------------- logging
+def _exe_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(os.path.dirname(sys.executable))
+    return Path(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _setup_logging() -> Path:
+    """Log to agent_bridge.log next to the exe (fallback: %APPDATA%), and to
+    the console. Returns the path actually used."""
+    candidates = [_exe_dir() / "agent_bridge.log", APP_DIR / "agent_bridge.log"]
+    handlers = []
+    used = candidates[-1]
+    for path in candidates:
+        try:
+            fh = logging.FileHandler(path, mode="w", encoding="utf-8")
+            handlers.append(fh)
+            used = path
+            break
+        except Exception:
+            continue
+    handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+    )
+    return used
 
 
 # ---------------------------------------------------------------- token
@@ -65,35 +104,79 @@ def load_or_make_token() -> str:
     try:
         TOKEN_FILE.write_text(tok, encoding="utf-8")
     except Exception as e:
-        print(f"[warn] could not save token: {e}")
+        log.warning("could not save token: %s", e)
     return tok
 
 
+# ---------------------------------------------------------------- ports
+def _port_free(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port(host: str, preferred: int) -> int:
+    if _port_free(host, preferred):
+        return preferred
+    for p in range(preferred + 1, preferred + 21):
+        if _port_free(host, p):
+            log.warning("port %d is in use (an old copy may still be running) "
+                        "-> using %d instead", preferred, p)
+            return p
+    return preferred  # give up gracefully; bind will report the real error
+
+
 # ---------------------------------------------------------------- bridge
-def start_bridge(token: str) -> None:
+def start_bridge(token: str, host: str, port: int) -> None:
+    """Start uvicorn in a background thread. Any startup failure is captured
+    (full traceback) into SERVER_ERROR instead of vanishing into a dead
+    daemon thread."""
     os.environ["BRIDGE_TOKEN"] = token
-    import bridge_v3   # builds the FastAPI app with this token
-    import uvicorn
 
     def _run():
-        uvicorn.run(bridge_v3.app, host=HOST, port=PORT, log_level="warning")
-
-    threading.Thread(target=_run, daemon=True).start()
-    # wait until the port answers
-    for _ in range(50):
         try:
-            with socket.create_connection((HOST, PORT), 0.3):
-                return
+            import bridge_v3        # builds the FastAPI app with this token
+            import uvicorn
+            config = uvicorn.Config(bridge_v3.app, host=host, port=port,
+                                    log_level="warning")
+            server = uvicorn.Server(config)
+            log.info("uvicorn starting on %s:%d ...", host, port)
+            server.run()            # blocks until the server stops
+            log.info("uvicorn stopped.")
+        except Exception as e:       # noqa: BLE001 - we want EVERYTHING
+            SERVER_ERROR["exc"] = e
+            SERVER_ERROR["trace"] = traceback.format_exc()
+            log.error("BRIDGE FAILED TO START:\n%s", SERVER_ERROR["trace"])
+
+    threading.Thread(target=_run, daemon=True, name="uvicorn").start()
+
+
+def wait_until_listening(host: str, port: int, timeout: float = 25.0) -> bool:
+    """Return True once the port accepts a connection, False on timeout or if
+    the server thread already recorded a startup error."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if SERVER_ERROR["exc"] is not None:
+            return False
+        try:
+            with socket.create_connection((host, port), 0.3):
+                SERVER_READY.set()
+                return True
         except OSError:
             time.sleep(0.2)
+    return False
 
 
 # ---------------------------------------------------------------- cloudflared
 def find_cloudflared() -> str | None:
     import shutil
-    # bundled next to the exe / in the PyInstaller temp dir?
-    for base in filter(None, [os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else None,
-                              getattr(sys, "_MEIPASS", None), str(APP_DIR), os.getcwd()]):
+    for base in filter(None, [
+            os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else None,
+            getattr(sys, "_MEIPASS", None), str(APP_DIR), os.getcwd()]):
         cand = Path(base) / "cloudflared.exe"
         if cand.exists():
             return str(cand)
@@ -104,24 +187,24 @@ def ensure_cloudflared() -> str | None:
     exe = find_cloudflared()
     if exe:
         return exe
-    print("cloudflared not found. Trying winget install (one time)...")
+    log.info("cloudflared not found. Trying winget install (one time)...")
     try:
         subprocess.run(["winget", "install", "--accept-source-agreements",
                         "--accept-package-agreements", "--silent", "-e",
                         "--id", "Cloudflare.cloudflared"], timeout=300)
     except Exception as e:
-        print(f"[warn] winget failed: {e}")
+        log.warning("winget failed: %s", e)
     return find_cloudflared()
 
 
-def start_tunnel(exe: str) -> subprocess.Popen | None:
+def start_tunnel(exe: str, host: str, port: int) -> subprocess.Popen | None:
     try:
         proc = subprocess.Popen(
-            [exe, "tunnel", "--url", f"http://{HOST}:{PORT}"],
+            [exe, "tunnel", "--url", f"http://{host}:{port}"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as e:
-        print(f"[warn] could not start cloudflared: {e}")
+        log.warning("could not start cloudflared: %s", e)
         return None
 
     def _pump():
@@ -148,15 +231,13 @@ def _announce(url: str) -> None:
     block = (f"BRIDGE URL : {url}\n"
              f"BRIDGE TOKEN: {token}\n"
              f"Header to send: X-Bridge-Token: {token}")
-    print("\n" + "=" * 62)
-    print("  PASTE THIS INTO YOUR AGENT (the arena):")
-    print("-" * 62)
-    print(block)
-    print("=" * 62)
+    bar = "=" * 62
+    log.info("\n%s\n  PASTE THIS INTO YOUR AGENT (the arena):\n%s\n%s\n%s",
+             bar, "-" * 62, block, bar)
     try:
         import platform_win
         if platform_win.copy_to_clipboard(block):
-            print("  (copied to clipboard)")
+            log.info("(copied to clipboard)")
     except Exception:
         pass
 
@@ -164,34 +245,52 @@ def _announce(url: str) -> None:
 def print_setup_hints() -> None:
     try:
         import platform_win
-        print("\nFirst-run setup (optional, you do each one yourself):")
+        log.info("First-run setup (optional, you do each one yourself):")
         for line in platform_win.security_checklist():
-            print("  - " + line)
-        print("\n  Open the security pages now?  ->  POST /setup/security")
-        print("  Start at login as admin?      ->  POST /setup/autostart {\"admin\":true}")
-        print("  (The bridge opens Settings pages and creates a login task; it never")
-        print("   turns Defender/SmartScreen/UAC off for you.)")
+            log.info("  - %s", line)
+        log.info("  Open security pages: POST /setup/security   |   "
+                 "Start at login (admin): POST /setup/autostart {\"admin\":true}")
     except Exception:
         pass
 
 
 # ---------------------------------------------------------------- dashboard
-def open_dashboard(token: str) -> None:
-    """Open the local web UI in the default browser, token in the #fragment
-    (kept client-side; never sent to the server)."""
+def open_dashboard(host: str, port: int, token: str) -> None:
     try:
         import webbrowser
-        webbrowser.open(f"http://{HOST}:{PORT}/ui#token={token}")
+        webbrowser.open(f"http://{host}:{port}/ui#token={token}")
+    except Exception as e:
+        log.warning("could not open browser: %s", e)
+
+
+# ---------------------------------------------------------------- error UI
+def show_error(title: str, message: str) -> None:
+    """Pop a visible message box so a windowed run isn't a blank background
+    process. Falls back to console only if Tk is unavailable."""
+    log.error("%s: %s", title, message)
+    try:
+        import tkinter as tk
+        from tkinter import scrolledtext
+        root = tk.Tk()
+        root.title(title)
+        root.geometry("640x360")
+        root.attributes("-topmost", True)
+        box = scrolledtext.ScrolledText(root, wrap="word", font=("Consolas", 10))
+        box.insert("1.0", message)
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True, padx=10, pady=10)
+        tk.Button(root, text="Close", command=root.destroy).pack(pady=6)
+        root.mainloop()
     except Exception:
-        pass
+        # No GUI available — keep the console open so the user can read it.
+        try:
+            input("\nPress Enter to close...")
+        except Exception:
+            time.sleep(60)
 
 
 # ---------------------------------------------------------------- floating overlay
 def run_overlay(stop_evt: threading.Event) -> None:
-    """Small always-on-top circle that pulses while the agent acts, idle
-    otherwise. Draggable, corner-pinned, and hidden when the user turns it off
-    in the dashboard (which drops the overlay.off flag). Tkinter is built in;
-    if it's missing we just wait quietly."""
     try:
         import tkinter as tk
     except Exception:
@@ -261,38 +360,65 @@ def run_overlay(stop_evt: threading.Event) -> None:
 
 # ---------------------------------------------------------------- main
 def main() -> None:
+    # Onefile bootloader safety: never let a child process re-run main().
+    try:
+        import multiprocessing
+        multiprocessing.freeze_support()
+    except Exception:
+        pass
+
+    log_path = _setup_logging()
+    log.info("=" * 62)
+    log.info("agent-bridge (Windows) starting")
+    log.info("exe/frozen=%s  python=%s", getattr(sys, "frozen", False), sys.version.split()[0])
+    log.info("exe dir=%s", _exe_dir())
+    log.info("cwd=%s", os.getcwd())
+    log.info("log file=%s", log_path)
+    log.info("=" * 62)
+
+    global PORT
     token = load_or_make_token()
     _TOKEN_CACHE["token"] = token
-    print("=" * 62)
-    print("  agent-bridge (Windows) starting...")
-    print(f"  local API: http://{HOST}:{PORT}   (token saved in {TOKEN_FILE})")
-    print("=" * 62)
 
-    start_bridge(token)
-    print("  bridge is up on 127.0.0.1:8765")
+    PORT = pick_port(HOST, PORT)
+    log.info("local API will be http://%s:%d  (token saved in %s)", HOST, PORT, TOKEN_FILE)
+
+    start_bridge(token, HOST, PORT)
+
+    if not wait_until_listening(HOST, PORT, timeout=25.0):
+        detail = SERVER_ERROR["trace"] or (
+            "The local server did not start listening on "
+            f"{HOST}:{PORT} within 25 seconds, and no error was raised.\n"
+            "An old copy may still be holding the port — open Task Manager, end\n"
+            "every 'agent_bridge' and 'cloudflared' process, then run this again.")
+        msg = ("agent-bridge could not start its local server, so the dashboard\n"
+               "was NOT opened.\n\n"
+               f"Log file: {log_path}\n"
+               "Please send that file so this can be fixed.\n\n"
+               "---- error ----\n" + detail)
+        show_error("agent-bridge failed to start", msg)
+        return
+
+    log.info("bridge is listening on %s:%d", HOST, PORT)
 
     exe = ensure_cloudflared()
     tunnel = None
     if exe:
-        tunnel = start_tunnel(exe)
-        print("  cloudflared starting — your public URL will appear below in a few seconds...")
+        tunnel = start_tunnel(exe, HOST, PORT)
+        log.info("cloudflared starting — your public URL will appear below in a few seconds...")
     else:
-        print("  cloudflared not available. The bridge still runs locally on "
-              f"http://{HOST}:{PORT}. Install cloudflared and rerun for a public URL,")
-        print("  or point the agent at the local address over your own LAN/VPN.")
+        log.info("cloudflared not available. The bridge still runs locally on "
+                 "http://%s:%d. Install cloudflared for a public URL.", HOST, PORT)
 
     print_setup_hints()
-    open_dashboard(token)
-    print(f"\n  Dashboard: http://{HOST}:{PORT}/ui  (opened in your browser)")
+    open_dashboard(HOST, PORT, token)
+    log.info("Dashboard opened: http://%s:%d/ui", HOST, PORT)
 
     stop_evt = threading.Event()
-    # keep the tunnel tidy on exit
     import atexit
     atexit.register(lambda: tunnel and tunnel.terminate())
-    print("  Running. A small 'agent working' circle sits in the corner "
-          "(turn it off in the dashboard). Close the window to stop.\n")
-    # The overlay owns the main thread (Tkinter requires it); the bridge and
-    # tunnel already run in background threads.
+    log.info("Running. A small 'agent working' circle sits in the corner "
+             "(turn it off in the dashboard). Close this window to stop.")
     try:
         run_overlay(stop_evt)
     except KeyboardInterrupt:
@@ -304,7 +430,7 @@ def main() -> None:
                 tunnel.terminate()
             except Exception:
                 pass
-    print("  agent-bridge stopped.")
+    log.info("agent-bridge stopped.")
 
 
 if __name__ == "__main__":

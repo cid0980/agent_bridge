@@ -1,0 +1,63 @@
+# -*- mode: python ; coding: utf-8 -*-
+# PyInstaller spec — builds agent_bridge.exe, one self-contained file.
+# Entry point is launcher_win.py (token -> bridge -> cloudflared -> dashboard
+# -> floating overlay). Build on Windows:  pyinstaller agent_bridge.spec
+# The GitHub Actions workflow drops cloudflared.exe next to this spec first so
+# it gets bundled and the exe is truly one click; if it isn't present the
+# launcher finds cloudflared on PATH or winget-installs it on first run.
+
+import os
+from PyInstaller.utils.hooks import collect_submodules
+
+hidden = []
+for pkg in ("uvicorn", "uiautomation", "comtypes"):
+    try:
+        hidden += collect_submodules(pkg)
+    except Exception:
+        pass
+hidden += [
+    "comtypes", "comtypes.client", "comtypes.stream",
+    "mss", "mss.tools", "mss.windows",
+    "PIL", "PIL.Image", "PIL.ImageDraw",
+    "pexpect", "pexpect.popen_spawn",
+    "psutil", "sqlite3", "tkinter",
+    # our own modules (imported dynamically / conditionally)
+    "bridge_v3", "server", "platform_win", "interaction_log", "dashboard",
+    "anyio", "click", "h11",
+]
+
+binaries = []
+_cf = os.path.join(os.getcwd(), "cloudflared.exe")
+if os.path.exists(_cf):
+    binaries.append((_cf, "."))
+
+a = Analysis(
+    ["launcher_win.py"],
+    pathex=["."],
+    binaries=binaries,
+    datas=[],
+    hiddenimports=hidden,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["fastmcp", "matplotlib", "numpy.testing", "pytest"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="agent_bridge",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    runtime_tmpdir=None,
+    console=False,          # windowed: the dashboard + floating circle ARE the UI
+    disable_windowed_traceback=False,
+    icon=None,
+)

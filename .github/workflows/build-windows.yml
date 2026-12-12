@@ -1,0 +1,53 @@
+name: build-windows-exe
+
+# Builds agent_bridge.exe on a real Windows runner (this is why the exe can't
+# be built on the Linux dev box). Every push to main uploads the exe as a
+# workflow ARTIFACT (download it from the run's "Artifacts" section — nothing
+# is published publicly). A GitHub RELEASE is attached only when you push a
+# version tag like v3.3.0, so nothing goes public until you choose to tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # needed only by the tag-triggered release step
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller uiautomation
+
+      - name: Download cloudflared (bundled into the exe)
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "cloudflared.exe"
+        shell: pwsh
+
+      - name: Build one-file exe
+        run: pyinstaller --clean --noconfirm agent_bridge.spec
+
+      - name: Upload exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent_bridge-windows
+          path: dist/agent_bridge.exe
+          if-no-files-found: error
+
+      - name: Attach to release (only on a version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/agent_bridge.exe

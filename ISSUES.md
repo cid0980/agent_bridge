@@ -376,3 +376,67 @@ On the target Linux (Ubuntu/GNOME Wayland tested):
 5. Apps get `POST /safe-kill`; never a broad `pkill` (#S6).
 6. Long commands → `/jobs/start` + poll, never a held request (#T1).
 7. Shut down in order: apps → daemons → **services last**.
+
+---
+
+## 12. 🪟 WINDOWS field manual (#WIN) — v3.3 port
+
+The bridge now runs on Windows. Different plumbing, same endpoints. Linux is
+untouched (everything branches at runtime on `os.name`).
+
+### #WIN1 — what replaces each Linux piece
+| job | Linux | Windows |
+|---|---|---|
+| mouse/keyboard/type/scroll | ydotool (evdev) | `platform_win.py` via **SendInput** (ctypes) |
+| screenshot | xdg portal / mss | **mss** directly (no Wayland portal) |
+| click by name | — | **UI Automation** (`uiautomation` pip pkg) |
+| kill / probe | pkill / pgrep | **taskkill / tasklist** (psutil if present) |
+| schedule | crontab | **schtasks** (tasks namespaced under `agent-bridge\`) |
+| install | apt / snap | **winget** (pip only outside the exe) |
+| shell | bash (pexpect) | **PowerShell** (PopenSpawn, prompt-function marker) |
+| tunnel URL | journalctl | file `%APPDATA%\agent-bridge\tunnel.url` (launcher writes it) |
+
+`/gui/rawkeys` is Linux-only (raw evdev). On Windows use `/gui/keys` with named
+combos, or the UIA endpoints.
+
+### #WIN2 — unsigned-exe friction is EXPECTED, not a bug
+- **SmartScreen** ("Windows protected your PC"): one-time, **More info → Run
+  anyway**. Only a paid code-signing cert removes it.
+- **Defender** may quarantine a PyInstaller exe that has a remote shell +
+  screen control (it looks like RAT behaviour — because functionally it is one,
+  with your consent). Add a Defender **folder exclusion** for the exe's folder
+  (the dashboard Setup panel opens the page and shows the exact path).
+- **Firewall**: usually no prompt — the bridge binds `127.0.0.1` only and the
+  tunnel dials outward.
+The bridge opens these Settings pages for you and **never toggles them itself**.
+
+### #WIN3 — elevation without endless UAC
+Admin-level file/process work needs an elevated token. Rather than click a UAC
+dialog per action (impossible — UAC lives on the secure desktop, off-limits to
+every automation tool), do it once: `POST /setup/autostart {"admin":true}`
+makes a logon Task Scheduler entry with **highest privileges**. You approve one
+UAC prompt creating it (run the exe as admin once if it refuses). After the next
+logon the bridge starts elevated and its shell/UIA tools inherit that token.
+
+### #WIN4 — click OK without screenshots (the #G8 fix, done right on Windows)
+`POST /ui/elements` lists controls (name, type, rect, clickable). `POST /ui/click
+{"name":"OK"}` invokes it through the accessibility pattern — no coordinates, no
+dock/zoom/focus drift. `POST /win/tree` dumps a whole window's tree as JSON.
+Falls back to `/shot` + `/gui/click` for games / custom-drawn UIs UIA can't see.
+
+### #WIN5 — the recall store is memory, not learning
+`agent_bridge_memory.db` (SQLite, next to the exe) logs every GUI/UIA action:
+window, element, coords, found?, succeeded?, did the window change?. Query it
+(`/mem/query`, `/mem/summary`) to recall where a control was and whether a click
+worked last time. The bridge stores; the agent learns from it.
+
+### #WIN6 — can't build the exe on a Linux box
+PyInstaller is not a cross-compiler. The GitHub Actions workflow
+(`build-windows-exe`) builds on `windows-latest`, bundles `cloudflared.exe`, and
+uploads `agent_bridge.exe` as a run artifact. A Release is attached only when a
+`v*` tag is pushed — nothing goes public until you tag.
+
+### #WIN7 — shell is PowerShell, and it's less battle-tested than bash
+The Windows shell path uses a prompt-function marker; multi-line / interactive
+prompts are less proven than the Linux bash path. If a command hangs, use
+`/shell/drain` and prefer `/jobs/start` for anything long (same as #T1).

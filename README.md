@@ -16,11 +16,16 @@ read it before deploying anywhere new, and the next machine skips the entertainm
 
 | File | What it is |
 |---|---|
-| `bridge_v3.py` | **The main server (v3.1). God mode.** Everything below runs from this one file. |
+| `bridge_v3.py` | **The main server (v3.3). God mode.** Cross-platform; everything runs from this one file. |
+| `platform_win.py` | Windows implementations: SendInput, mss screenshots, UI Automation, window control, clipboard, schtasks, winget, security-page opener. |
+| `interaction_log.py` | Local SQLite recall store — logs every GUI/UIA action so the agent can look up what worked before. |
+| `dashboard.py` | The web UI served at `/ui` (status, live feed, logs, setup panel). |
+| `launcher_win.py` | Windows exe entry point: token → bridge → cloudflared → dashboard → floating "agent working" circle. |
+| `agent_bridge.spec` + `.github/workflows/build-windows.yml` | PyInstaller one-file build, built on a Windows GitHub Actions runner. |
 | `bridge_server.py` / `bridge_v2.py` | Earlier generations, kept for history/learning |
-| `server.py` | The **MCP-native** version — use this one with Cursor / VS Code / Claude |
+| `server.py` | The **MCP-native** version — use this one with Cursor / VS Code / Claude (fastmcp optional) |
 | `test_client.py` | Local smoke test |
-| `install.sh` / `install.ps1` | One-command installers (Linux/macOS, Windows) |
+| `install.sh` / `install.ps1` | One-command installers (Linux/macOS, Windows-with-Python) |
 | `agent/bridge.sh` | Helper functions an agent sources to drive the bridge |
 | **`ISSUES.md`** | **The field manual:** every bug/footgun from battle-testing + the fix for each. |
 | `tools_linux/portal_shot.py` | Wayland-safe screenshot helper (xdg portal, subscribe-first pattern) |
@@ -87,14 +92,30 @@ cd agent_bridge
                       # + ydotool/python3-gi + input group on Linux → then LOG OUT & BACK IN once
 ```
 
-**Windows** (PowerShell)
+**Windows — one exe, no Python needed (v3.3)**
+1. Download `agent_bridge.exe` from the repo's **Actions** tab → latest
+   `build-windows-exe` run → **Artifacts** (or from a tagged Release).
+2. Double-click it. On first run it makes & saves a token, starts cloudflared,
+   opens a **dashboard** in your browser, and copies the **URL + token** to your
+   clipboard. Paste that into your agent. A small "agent working" circle sits in
+   the corner while it acts (turn it off in the dashboard).
+3. Windows will warn once that it's an unsigned app: **More info → Run anyway**.
+   See the dashboard's Setup panel (and ISSUES.md #WIN) for the one-time
+   Defender exclusion and the optional "start at login as admin".
+
+The exe never turns off Defender, SmartScreen or UAC — it only opens those
+Settings pages for *you* to decide. Build it yourself instead? `pip install -r
+requirements.txt pyinstaller uiautomation` then `pyinstaller agent_bridge.spec`
+on a Windows machine.
+
+The older Python-based Windows installer still works if you prefer it:
 ```powershell
 git clone https://github.com/cid0980/agent_bridge.git
 cd agent_bridge
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Then (any OS):
+Then (Linux/macOS, or the Python install):
 ```bash
 cloudflared tunnel --url http://127.0.0.1:8765        # prints your https://…trycloudflare.com URL
 ```
@@ -137,10 +158,37 @@ curl -H "$H" -X POST "$U/tools/disk_alert"                      # call it, immed
 Agents: `source agent/bridge.sh` after exporting `BRIDGE_URL` + `BRIDGE_TOKEN` and
 you get `bshell`, `bjob`, `bshot`, `bimg`, `bapp`, `binstall` …
 
+## 🪟 Windows (v3.3) — click by name, not pixels
+
+The same bridge runs on Windows (input via SendInput, screenshots via mss,
+scheduling via Task Scheduler, installs via winget, shell = PowerShell). On top
+of that it adds endpoints so an agent needn't screenshot-and-guess:
+
+| area | endpoints |
+|---|---|
+| **UI Automation** (act by control name/role) | `POST /ui/elements`, `POST /ui/click {"name":"OK"}`, `POST /ui/settext` |
+| **Windows** | `GET /win/list`, `POST /win/focus`, `POST /win/manage` (move/resize/min/max/close), `POST /win/tree`, `POST /win/wait`, `POST /win/launch`, `POST /win/shot` (one window) |
+| **Clipboard** | `GET /clipboard`, `POST /clipboard` |
+| **Recall store** (local SQLite history, not ML) | `POST /mem/log`, `GET /mem/query`, `GET /mem/summary`; every GUI/UIA action auto-logs |
+| **Live + UI** | `GET /activity`, dashboard at `/ui`, floating indicator toggle `POST /setup/overlay` |
+| **Setup (opens pages, changes nothing)** | `POST /setup/security`, `POST /setup/autostart {"admin":true}` |
+
+Dashboard (`http://127.0.0.1:8765/ui`): connection + URL/token with copy
+buttons, a live feed of what the agent is doing, a searchable log browser, and a
+Setup panel whose buttons open the Windows security pages for you. A small
+always-on-top circle pulses while the agent acts.
+
+**Elevated access (optional, your choice):** `POST /setup/autostart {"admin":true}`
+creates a logon task that runs the bridge with highest privileges after one
+normal UAC consent — then admin-level work needs no per-action UAC. The bridge
+**never** clicks a UAC dialog, touches the secure desktop/lock screen, or
+disables any security control; Windows blocks those for every program.
+
 ## 🔒 Security notes (read these)
 
 - The token is the **only** lock on the door. Anyone with URL + token gets a shell as your user — including `sudo` via the interactive shell. Never post them publicly; close the tunnel when done.
-- Every request is logged to `~/local-mcp-bridge/audit.log`.
+- Every request is logged to `audit.log` (`~/local-mcp-bridge/` on Linux, `%APPDATA%\agent-bridge\` on Windows). The interaction recall store sits beside it as `agent_bridge_memory.db`.
+- `/health` is unauthenticated but now returns only `{"ok":true}` — tool names and shell sessions are behind the token-protected `/status`.
 - Quick-tunnel traffic terminates at Cloudflare's edge. For stricter setups use a named tunnel + **Cloudflare Access**, or restrict to localhost-only and skip the tunnel entirely for LAN use.
 - `/tools/add` runs arbitrary Python — that's the point (god mode), and it's why the token matters.
 - Secrets typed into `/shell/type` (e.g. sudo passwords) appear in `audit.log` — it's chmod-600-worthy on multi-user machines.

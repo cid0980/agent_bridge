@@ -1,19 +1,23 @@
 name: build-windows-exe
 
 # Builds agent_bridge.exe on a real Windows runner (this is why the exe can't
-# be built on the Linux dev box). Every push to main uploads the exe as a
-# workflow ARTIFACT (download it from the run's "Artifacts" section — nothing
-# is published publicly). A GitHub RELEASE is attached only when you push a
-# version tag like v3.3.0, so nothing goes public until you choose to tag.
+# be built on the Linux dev box), then PUBLISHES it so there is always a
+# permanent direct-download link to the newest build:
+#
+#   https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe
+#
+# Every push to main makes a new release tagged  build-<run number>  and marks
+# it as GitHub's "Latest" release, so the URL above always serves the freshest
+# exe. The last 3 builds are kept for history; older releases and their tags
+# are deleted automatically. The run also keeps a workflow Artifact copy.
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch: {}
 
 permissions:
-  contents: write   # needed only by the tag-triggered release step
+  contents: write   # create releases, upload the exe, delete old releases/tags
 
 jobs:
   build:
@@ -32,22 +36,51 @@ jobs:
           pip install pyinstaller uiautomation
 
       - name: Download cloudflared (bundled into the exe)
+        shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "cloudflared.exe"
-        shell: pwsh
 
       - name: Build one-file exe
         run: pyinstaller --clean --noconfirm agent_bridge.spec
 
-      - name: Upload exe artifact
+      - name: Upload exe artifact (per-run copy)
         uses: actions/upload-artifact@v4
         with:
           name: agent_bridge-windows
           path: dist/agent_bridge.exe
           if-no-files-found: error
 
-      - name: Attach to release (only on a version tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      # Publish a release for THIS build and mark it as GitHub's "Latest", so
+      # /releases/latest/download/agent_bridge.exe always points at it.
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: |
+            Automated Windows build (commit ${{ github.sha }}).
+            Always-newest download:
+            https://github.com/${{ github.repository }}/releases/latest/download/agent_bridge.exe
           files: dist/agent_bridge.exe
+          make_latest: true
+          fail_on_unmatched_files: true
+
+      # Keep only the 3 newest build-* releases; delete older ones and their tags.
+      - name: Prune old builds (keep last 3)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            > old_tags.txt
+          if [ ! -s old_tags.txt ]; then
+            echo "Nothing to prune (3 or fewer builds)."
+            exit 0
+          fi
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "Deleting old release and tag: $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done < old_tags.txt

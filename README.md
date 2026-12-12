@@ -93,8 +93,11 @@ cd agent_bridge
 ```
 
 **Windows — one exe, no Python needed (v3.3)**
-1. Download `agent_bridge.exe` from the repo's **Actions** tab → latest
-   `build-windows-exe` run → **Artifacts** (or from a tagged Release).
+1. Download the newest `agent_bridge.exe` — permanent direct link:
+   **https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe**
+   (This always serves the latest build. Each push to main publishes a new
+   `build-N` release; the 3 newest are kept, older ones auto-deleted. A per-run
+   copy also sits under the **Actions** tab → latest run → **Artifacts**.)
 2. Double-click it. On first run it makes & saves a token, starts cloudflared,
    opens a **dashboard** in your browser, and copies the **URL + token** to your
    clipboard. Paste that into your agent. A small "agent working" circle sits in

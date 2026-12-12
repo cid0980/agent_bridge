@@ -2680,6 +2680,15 @@ def status():
     """Everything about the box in ONE call — use this first after a reconnect."""
     session = (os.environ.get("SESSIONNAME") if _IS_WIN
                else os.environ.get("XDG_SESSION_TYPE")) or None
+    if _IS_WIN and not session:      # no SESSIONNAME (service / some elevated starts)
+        try:
+            import ctypes
+            sid = ctypes.c_ulong()
+            if ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+                session = ("services (session 0 — no desktop: GUI calls won't work)"
+                           if sid.value == 0 else f"session {sid.value}")
+        except Exception:
+            pass
     out: dict = {"version": BRIDGE_VERSION, "uptime_s": int(time.time() - STARTED),
                  "pid": os.getpid(), "session": session,
                  "wayland": _is_wayland(), "hot_tools": list(_HOT_TOOLS),

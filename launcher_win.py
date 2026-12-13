@@ -450,16 +450,20 @@ def start_tunnel(exe: str, host: str, port: int) -> subprocess.Popen | None:
              "stops automatically with this program" if tied else "recorded for cleanup")
 
     def _pump():
-        for line in iter(proc.stdout.readline, ""):
-            m = _URL_RE.search(line or "")
-            if m:
-                url = m.group(0)
-                try:
+        url, registered, announced = None, False, False
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                match = _URL_RE.search(line or "")
+                if match: url = match.group(0)
+                if 'Registered tunnel connection' in line: registered=True
+                if registered and url and not announced:
+                    announced=True
                     TUNNEL_URL_FILE.write_text(url, encoding="utf-8")
-                except Exception:
-                    pass
-                _record_tunnel_url(url)
-                _announce(url)
+                    _record_tunnel_url(url)
+                    _announce(url)
+        finally:
+            if TUNNEL_URL_FILE.exists() and TUNNEL_URL_FILE.read_text(encoding='utf8')==url:
+                TUNNEL_URL_FILE.unlink(missing_ok=True)
 
     threading.Thread(target=_pump, daemon=True).start()
     return proc
@@ -470,13 +474,13 @@ _TOKEN_CACHE = {"token": ""}
 
 
 def _announce(url: str) -> None:
+    from companion_state import PROTOCOL
     token = _TOKEN_CACHE["token"]
     block = (f"BRIDGE URL : {url}\n"
              f"BRIDGE TOKEN: {token}\n"
-             f"Header to send: X-Bridge-Token: {token}")
-    bar = "=" * 62
-    log.info("\n%s\n  PASTE THIS INTO YOUR AGENT (the arena):\n%s\n%s\n%s",
-             bar, "-" * 62, block, bar)
+             f"Header to send: X-Bridge-Token: {token}\n" + PROTOCOL)
+    # Never send the token through the file logger.
+    print("Desktop bridge connected. Paste this into your agent:\n" + block, flush=True)
     try:
         import platform_win
         if platform_win.copy_to_clipboard(block):
@@ -578,8 +582,16 @@ def run_overlay(stop_evt: threading.Event, host: str = HOST, port: int = PORT,
             except Exception:
                 pass
             return
+        if bridge_v3 and bridge_v3.COMPANION.quit_requested:
+            bridge_v3.COMPANION.quit_requested=False
+            if buddy.confirm_quit():
+                stop_evt.set()
+                root.destroy()
+                return
         hidden = OVERLAY_OFF_FLAG.exists()
         if hidden and shown["v"]:
+            buddy.cancel()
+            buddy.chat.close()
             root.withdraw()
             shown["v"] = False
         elif not hidden and not shown["v"]:
@@ -709,6 +721,7 @@ def main() -> None:
 
     exe = ensure_cloudflared()
     tunnel = None
+    TUNNEL_URL_FILE.unlink(missing_ok=True)
     if exe:
         tunnel = start_tunnel(exe, HOST, PORT)
         log.info("cloudflared starting — your public URL will appear below in a few seconds...")
@@ -737,8 +750,31 @@ def main() -> None:
                 tunnel.terminate()
             except Exception:
                 pass
+    TUNNEL_URL_FILE.unlink(missing_ok=True)
     log.info("agent-bridge stopped.")
 
 
+def _companion_test():
+    """No tunnel, console secrets or live automation needed for the build check."""
+    import tempfile
+    import bridge_v3, overlay_char
+    from companion_state import ASSETS, VOICE, Companion
+    with tempfile.TemporaryDirectory() as folder:
+        bridge_v3.COMPANION = Companion(folder)
+        bridge_v3.COMPANION.options['language']='off'
+        root,buddy=overlay_char.make_window(lambda:{})
+        root.update()
+        assert len(VOICE['tracks'])==36 and all((ASSETS/(name+'.mp3')).is_file() for name in VOICE['tracks'])
+        buddy.working=False
+        for n in range(1,14):
+            buddy.say(n,True)
+            buddy.render(time.monotonic()+1,'idle',False,0)
+            root.update()
+        buddy.chat.open();root.update();buddy.chat.close()
+        root.destroy()
+        print('Mahiru OK: 13 reactions, 36 audio assets, Tk panel')
+
+
 if __name__ == "__main__":
-    main()
+    if '--companion-test' in sys.argv: _companion_test()
+    else: main()

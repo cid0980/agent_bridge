@@ -140,7 +140,7 @@ check("/safe-kill wildcard refused", r.status_code == 400, r.text[:200])
 # --- status --------------------------------------------------------------------
 st = c.get("/status", headers=H).json()
 check("/status session name", st.get("session") not in (None, "?"), st.get("session"))
-check("/status version", st.get("version") == "3.5", st.get("version"))
+check("/status version", st.get("version") == "4.0.0", st.get("version"))
 
 # --- #GUI1: type_text reports how much it actually sent ----------------------
 r = pw.type_text("")

@@ -419,6 +419,23 @@ async def _audit(request: Request, call_next):
     token_ok = not public or secrets.compare_digest(request.headers.get("x-bridge-token", ""),
                                                     TOKEN)
 
+    # Never log chat bodies or make them desktop activity events.
+    control = path.startswith('/chat/') or path.startswith('/companion/') or path=='/agent/status'
+    safe_read = method=='GET' and path in ('/', '/ui', '/health','/status','/agent/status','/activity',
+        '/setup/overlay','/companion/settings','/activity/feed','/favicon.ico')
+    def notice(response):
+        if token_ok:
+            a=COMPANION.attention()
+            response.headers['X-Chat-Unread']=str(a['unread_count'])
+            response.headers['X-Automation-State']=a['state']
+            response.headers['Cache-Control']='no-store'
+        return response
+    def blocked():
+        a=COMPANION.attention()
+        return notice(JSONResponse(dict(ok=False,error='USER_'+a['state'].upper(),attention=a),status_code=409))
+    if COMPANION.held and not (safe_read or path.startswith('/chat/') or path in ('/companion/chat','/companion/quit')):
+        return blocked()
+    epoch=COMPANION.epoch
     # ---- 2. read JSON bodies (capped); stream multipart straight to the route ----
     body = b""
     multipart = "multipart/form-data" in ctype
@@ -444,6 +461,47 @@ async def _audit(request: Request, call_next):
                 "detail": f"request body over the {cap // 2 ** 20} MB limit",
                 "hint": "BRIDGE_MAX_UPLOAD_MB / BRIDGE_MAX_BODY_MB on the PC raise it"})
 
+    if control:
+        if multipart or len(body)>32768 or (path.startswith('/chat/') and request.headers.get('origin')):
+            return notice(JSONResponse({'ok':False,'error':'Invalid chat or control request'},status_code=400))
+        try:
+            data = json.loads(body or b'{}')
+            if not isinstance(data,dict): raise ValueError()
+            out = {'ok':True}
+            c = COMPANION
+            action = (method,path)
+            if action == ('GET','/chat/status'): pass
+            elif action in (('GET','/chat/unread'), ('GET','/chat/history')):
+                out['messages']=c.retrieve(history=path.endswith('history'))
+            elif action == ('POST','/chat/ack'): c.ack(data['ids'])
+            elif action == ('POST','/chat/reply'): out['id']=c.add(data['text'],agent=True)
+            elif action == ('GET','/agent/status'): out['activity']=c.activity()
+            elif action == ('POST','/agent/status'):
+                out['activity']=c.activity(data['state'],data.get('ttl_ms',90000)/1000)
+            elif action == ('GET','/companion/settings'): out.update(c.settings())
+            elif action == ('POST','/companion/settings') and not c.held: out.update(c.settings(data))
+            elif action == ('POST','/companion/quit'):
+                # The local owner must confirm in the native window. Never terminate by HTTP.
+                if request.url.hostname not in ('127.0.0.1','localhost','::1') or request.headers.get('cf-connecting-ip'):
+                    return notice(JSONResponse({'ok':False,'error':'Quit on the desktop'},status_code=403))
+                c.quit_requested=True
+            elif action == ('POST','/companion/chat'):
+                c.open_chat=True
+            elif action == ('POST','/companion/preview') and not c.held:
+                with c.lock:
+                    index=data['cue']
+                    if index=='stop': c.cancel_preview()
+                    elif index=='all' or (type(index)==int and 1<=index<=13):
+                        c.preview=list(range(1,14)) if index=='all' else [index]
+                        c.preview_total=len(c.preview); c.preview_index=0
+                        _OVERLAY_OFF_FLAG.unlink(missing_ok=True)
+                    else: raise ValueError()
+            else: return notice(JSONResponse({'ok':False,'error':'Unknown operation'},status_code=404))
+            out['attention']=c.attention()
+            return notice(JSONResponse(out))
+        except (ValueError,KeyError,TypeError,OverflowError):
+            return notice(JSONResponse({'ok':False,'error':'Invalid request or inbox full'},status_code=400))
+    if not safe_read and (COMPANION.held or COMPANION.epoch!=epoch): return blocked()
     quiet = (method == "GET" and request.headers.get("x-bridge-client") == "dashboard")
     who = f"from={ip} via={via} auth={'ok' if token_ok else 'NO'}"
     summary = (f"multipart {clen or '?'}B (upload; target logged by the route)" if multipart
@@ -495,7 +553,17 @@ async def _audit(request: Request, call_next):
         body = b""
         request._body = b""
         await asyncio.to_thread(_release_memory)
-    return response
+    if token_ok and response.headers.get('content-type','').startswith('application/json') and not response.headers.get('content-disposition') and int(response.headers.get('content-length','0')) in range(1,2097153):
+        raw=b''.join([chunk async for chunk in response.body_iterator]) if hasattr(response,'body_iterator') else response.body
+        try:
+            data=json.loads(raw)
+            if isinstance(data,dict):
+                data['attention']=COMPANION.attention()
+                raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
+        except (ValueError,UnicodeError): pass
+        headers=dict(response.headers); headers.pop('content-length',None)
+        response=Response(raw,status_code=status,headers=headers)
+    return notice(response)
 
 
 @app.exception_handler(RequestValidationError)
@@ -717,6 +785,33 @@ def _activity_end(ev: dict, status: int) -> None:
 # State dir for small UI flags (overlay on/off), per OS.
 _UI_STATE_DIR = (winmod.APP_DIR if (_IS_WIN and winmod) else STATE_DIR)
 _OVERLAY_OFF_FLAG = _UI_STATE_DIR / "overlay.off"
+from companion_state import Companion
+COMPANION = Companion(_UI_STATE_DIR)
+_RUNNING = set()
+
+
+def stop_automation(quitting=False):
+    """Only local Tk controls call this. Capture the current children, never the bridge."""
+    if quitting:
+        COMPANION.epoch+=1
+    else:
+        COMPANION.hold(True)
+    processes = list(_RUNNING) + [j['proc'] for j in list(JOBS.values())]
+    def finish():
+        with _SHELLS_LOCK:
+            shells = list(_SHELLS.values())
+            _SHELLS.clear()
+        for proc in processes:
+            try:
+                if proc.poll() is None: _kill_tree(proc)
+            except OSError: pass
+        for shell in shells:
+            try: shell.close()
+            except Exception: pass
+    worker=threading.Thread(target=finish,daemon=True)
+    worker.start()
+    if quitting: worker.join(3)
+
 
 
 def _log_action(action, before="", element=None, control_type=None,
@@ -1137,6 +1232,8 @@ def _run_structured(command: str, cwd: str | None, shell: str | None, timeout: i
         proc = subprocess.Popen(argv, shell=use_shell, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                 cwd=str(workdir), **_popen_group_kwargs())
+        _RUNNING.add(proc)
+        if COMPANION.held: _kill_tree(proc)
         d_out, d_err = _Drain(proc.stdout, _FIELD_CAP * 4), _Drain(proc.stderr, _FIELD_CAP * 4)
         d_out.start()
         d_err.start()
@@ -1162,6 +1259,7 @@ def _run_structured(command: str, cwd: str | None, shell: str | None, timeout: i
                 or getattr(e, "winerror", None) == 206 else "")
         out, err, rc = "", f"could not start {kind}: {e}{hint}", None
     finally:
+        if "proc" in locals(): _RUNNING.discard(proc)
         if script:
             try:
                 script.unlink()
@@ -1216,6 +1314,7 @@ def jobs_start(body: JobStart):
                             **_popen_group_kwargs())
     JOBS[jid] = {"proc": proc, "log": joblog, "cmd": body.command, "shell": kind,
                  "started": time.strftime("%H:%M:%S")}
+    if COMPANION.held: _kill_tree(proc)
     return {"job_id": jid, "hint": f"poll GET /jobs/{jid}?offset=0"}
 
 
@@ -1976,7 +2075,9 @@ def gui_batch(body: dict):
         raise HTTPException(400, 'need {"steps": [...]} — see endpoint docstring')
     stop = bool(body.get("stop_on_error", True))
     t0, out = time.time(), []
+    epoch=COMPANION.epoch
     for i, st in enumerate(steps):
+        if COMPANION.held or epoch!=COMPANION.epoch: raise HTTPException(409,"Batch paused locally")
         op = str(st.get("op", "")).lower()
         t = time.time()
         try:
@@ -2837,7 +2938,7 @@ def safe_kill(body: dict):
 
 # ---------- 🩺 ONE-CALL STATUS ----------
 STARTED = time.time()
-BRIDGE_VERSION = "3.5"
+BRIDGE_VERSION = "4.0.0"
 
 
 def _tunnel_info() -> dict:

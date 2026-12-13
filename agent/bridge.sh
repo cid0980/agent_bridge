@@ -20,9 +20,13 @@
 # GETs retry through short Cloudflare quick-tunnel blips (502/530 for ~25 s,
 # ISSUES.md #T1). POSTs are NOT retried automatically — a POST may already
 # have run on the PC; check GET /admin/audit before re-sending one.
-bget()  { curl -s --max-time 60 --retry 4 --retry-delay 6 --retry-connrefused \
+_bridge_alert() {
+  awk 'tolower($1)=="x-chat-unread:" && $2+0>0 {print "Live Chat: " $2+0 " unread. Use bunread"} tolower($1)=="x-automation-state:" && $2 !~ /^running/ {print "Stop: desktop automation " $2}' >&2
+}
+bunread() { bget /chat/unread; }
+bget()  { curl -s -D >(_bridge_alert) --max-time 60 --retry 4 --retry-delay 6 --retry-connrefused \
                -H "X-Bridge-Token: $BRIDGE_TOKEN" "$BRIDGE_URL$1"; }
-bpost() { curl -s --max-time 120 -X POST -H "X-Bridge-Token: $BRIDGE_TOKEN" \
+bpost() { curl -s -D >(_bridge_alert) --max-time 120 -X POST -H "X-Bridge-Token: $BRIDGE_TOKEN" \
                -H "Content-Type: application/json" -d "$2" "$BRIDGE_URL$1"; }
 _jqtext() { python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get(sys.argv[1], d))" "$1"; }
 
@@ -51,12 +55,12 @@ print(f'--- running={d[\"running\"]} exit={d[\"exit_code\"]} next_offset={d[\"ne
 bjobs() { bget /jobs; }
 
 # files
-bdown() { local f; f="$(basename "$1")"; curl -s -H "X-Bridge-Token: $BRIDGE_TOKEN" "$BRIDGE_URL/files/download?path=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$1")" -o "/tmp/$f" && echo "saved: /tmp/$f"; }
+bdown() { local f; f="$(basename "$1")"; curl -s -D >(_bridge_alert) -H "X-Bridge-Token: $BRIDGE_TOKEN" "$BRIDGE_URL/files/download?path=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$1")" -o "/tmp/$f" && echo "saved: /tmp/$f"; }
 # bup <local> [remote dir/ or file] [overwrite]   (no remote -> ~/Downloads/<name>)
-bup()   { curl -s -H "X-Bridge-Token: $BRIDGE_TOKEN" ${2:+-F "path=$2"} -F "overwrite=${3:-false}" -F "file=@$1" "$BRIDGE_URL/files/upload"; }
+bup()   { curl -s -D >(_bridge_alert) -H "X-Bridge-Token: $BRIDGE_TOKEN" ${2:+-F "path=$2"} -F "overwrite=${3:-false}" -F "file=@$1" "$BRIDGE_URL/files/upload"; }
 
 # images: fetch raw bytes, then view the saved file with your file-viewer tool
-bshot() { curl -s -H "X-Bridge-Token: $BRIDGE_TOKEN" "$BRIDGE_URL/screenshot" -o /tmp/remote_shot.png && echo "saved: /tmp/remote_shot.png  <- now open it with read_file"; }
+bshot() { curl -s -D >(_bridge_alert) -H "X-Bridge-Token: $BRIDGE_TOKEN" "$BRIDGE_URL/screenshot" -o /tmp/remote_shot.png && echo "saved: /tmp/remote_shot.png  <- now open it with read_file"; }
 bimg()  { bdown "$1"; }
 
 # GUI

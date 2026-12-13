@@ -9,8 +9,10 @@
 import os
 from PyInstaller.utils.hooks import collect_submodules
 
+if os.getenv('GITHUB_SHA'):
+    with open('mahiru/revision.txt','w') as f: f.write(os.environ['GITHUB_SHA'])
 hidden = []
-for pkg in ("uvicorn", "uiautomation", "comtypes"):
+for pkg in ("winrt", "uvicorn", "uiautomation", "comtypes"):
     try:
         hidden += collect_submodules(pkg)
     except Exception:
@@ -23,7 +25,7 @@ hidden += [
     "psutil", "sqlite3", "tkinter",
     # our own modules (imported dynamically / conditionally)
     "bridge_v3", "server", "platform_win", "interaction_log", "dashboard",
-    "overlay_char",
+    "overlay_char", "companion_state", "mahiru_desktop", "PIL.ImageTk", "PIL.WebPImagePlugin", "PIL._tkinter_finder",
     "anyio", "click", "h11",
 ]
 
@@ -36,7 +38,7 @@ a = Analysis(
     ["launcher_win.py"],
     pathex=["."],
     binaries=binaries,
-    datas=[],
+    datas=[("mahiru", "mahiru")],
     hiddenimports=hidden,
     hookspath=[],
     hooksconfig={},
@@ -60,5 +62,14 @@ exe = EXE(
     runtime_tmpdir=None,
     console=True,           # console: shows the URL/token block and any startup error
     disable_windowed_traceback=False,
-    icon=None,
+    icon="mahiru/mahiru.ico",
 )
+
+# Validate the bundled application in an isolated user directory before distributing it.
+# Never open a tunnel, read the owner's settings or play audio for this check.
+if os.name == 'nt':
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as scratch:
+        env = dict(os.environ, APPDATA=scratch, USERPROFILE=scratch, HOME=scratch)
+        subprocess.run([os.path.abspath(os.path.join(DISTPATH, 'agent_bridge.exe')), '--companion-test'],
+                       cwd=scratch, env=env, timeout=100, check=True)

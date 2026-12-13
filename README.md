@@ -1,3 +1,14 @@
+# Agent Bridge 4.0 · Mahiru for Windows
+
+[Download the latest Windows EXE](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe). Close the previous instance before opening the new one. A restart changes the temporary URL. The dashboard only enables combined Copy after cloudflared registers. Keep the token private: this is full computer access.
+
+- **Bridge**: connection, activity, separate Stop Mahiru, Open live chat and Stop all & quit (confirm in the native desktop window). The latter closes the tunnel and service, not the browser. Closing the console still exits. **Settings** contains developer and build details, Windows setup and health. Dashboard theme follows Windows or your saved choice.
+- **Mahiru**: 13 previews, play all/stop, per-reaction toggles, EN/JA or mute, volume, captions, three size presets, battery alerts and Windows call pause. Drag the overlay or use ↔, wheel, minimize, restore, center chat button or right-click menu. Windows call detection is best effort via PhoneCallManager and does not cover every third-party meeting app. Check its availability under Mahiru. Use manual Pause if unavailable. A simulated incoming-call preview does not block work. Voice playback uses Windows MCI. The monitor uses illustrations, not your real screen.
+- **Live chat**: local history under `%APPDATA%/agent-bridge/mahiru.json`, 200 entries of up to 2,000 characters. Pending → Delivered on retrieval → Read on explicit acknowledgement. Urgent also pauses automation until acknowledged **and** locally resumed. Stop additionally attempts to close bridge sessions, commands and jobs. Already dispatched work can finish. Clear twice via confirmation to recover if a sender is gone. Anyone with a bridge token can read chat. This is not a sandbox against privileged users. The Windows inbox and Connect-win inbox are separate.
+- **Agent protocol**: POST `/agent/status` with `{"state":"working"}` then renew every minute. Send `done` on verified success, `idle` for cancellation, `paused` for pauses. Only explicit sessions trigger greetings. Check `attention` on authenticated JSON objects, `X-Chat-Unread` and `X-Automation-State` on HTTP responses, including binary transfers. GET `/chat/status`, `/chat/unread`, `/chat/history`; acknowledge retrieved IDs with POST `/chat/ack` `{"ids":[1]}` and reply with POST `/chat/reply` `{"text":"Message"}`. The agent must poll; there is no remote resume. Do not log or share private messages. A hold blocks new automation requests (409) and interrupts batches between steps.
+
+---
+
 # 🌉 agent_bridge — give an AI agent hands on your machine
 
 A small bridge that lets a cloud AI agent (Arena Agent Mode, or any tool-using agent)

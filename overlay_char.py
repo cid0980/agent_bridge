@@ -625,7 +625,8 @@ def make_window(get_state, on_hide=None, on_open=None, x=None, y=None) -> tuple[
     dw, dh = _px(W), _px(H)
     root.geometry(f"{dw}x{dh}+{x if x is not None else sw - dw - 16}"
                   f"+{y if y is not None else sh - dh - 56}")
-    buddy = AgentBuddy(root, get_state, on_hide=on_hide, on_open=on_open, transparent=transparent)
+    from mahiru_desktop import Desktop
+    buddy = Desktop(root, get_state, on_hide, on_open, SCALE, KEY if transparent else '#fff6eb')
     try:
         _WINDOWS.append(root)
     except Exception:

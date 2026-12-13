@@ -19,7 +19,7 @@ HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agent-bridge</title>
+<title>Agent Bridge · Desktop</title><link rel="icon" href="data:image/webp;base64,@@portrait@@">
 <style>
   :root{--bg:#0d1017;--card:#151a24;--card2:#1a2030;--line:#252c3b;--fg:#e8ebf3;--mut:#8f9ab0;
         --accent:#7d8bff;--ok:#34d399;--bad:#f87171;--warn:#fbbf24;
@@ -111,16 +111,35 @@ HTML = r"""<!doctype html>
   .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#20263a;border:1px solid var(--line);
     padding:8px 14px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
   .toast.on{opacity:1}
+  [hidden]{display:none!important}
+  :root{--bg:#faf7f3;--card:#fff;--card2:#f2f6fb;--line:#e6e5e7;--fg:#26344a;--mut:#59697b;--accent:#345f87;--ok:#177451;--warn:#a35a15;--bad:#a63854;--hero:linear-gradient(120deg,#e3f0fa,#fae5e9);--rose:#fbe3ea;--berry:#923454}
+  :root.dark{--bg:#151923;--card:#202735;--card2:#293649;--line:#394559;--fg:#f5f2ee;--mut:#bdc8d7;--accent:#9ecbf5;--ok:#6edfb7;--warn:#ffd793;--bad:#ff9bb6;--hero:linear-gradient(120deg,#2a4359,#48344a);--rose:#503340;--berry:#ffbaca}
+  header{position:static;background:var(--card);padding:15px max(18px,calc((100% - 1150px)/2));flex-wrap:wrap}
+  .brand{font-size:19px;letter-spacing:-.4px}.logo{width:43px;height:43px;border-radius:14px}.brand span{font:12px system-ui}
+  nav{position:sticky;top:0;z-index:8;display:flex;gap:6px;justify-content:center;background:var(--bg);padding:13px 4px;border-bottom:1px solid var(--line)}
+  nav button{padding:9px clamp(8px,3.5vw,46px);background:transparent;border:0;font-weight:600;color:var(--mut)}nav .here{background:var(--card);color:var(--accent);box-shadow:0 1px 6px #192f5516}
+  main{max-width:1190px;grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr);padding-top:24px}.col{min-width:0}
+  .card{padding:22px;border-radius:21px;box-shadow:0 4px 18px #20264304}.card h2{font-size:16px;font-weight:650;letter-spacing:-.2px;color:var(--fg);text-transform:none;margin-bottom:15px}
+  .feature{background:var(--hero);border-radius:21px;display:flex;align-items:center;overflow:hidden;min-height:205px;position:relative;padding:24px}
+  .feature strong{font:700 34px Georgia,serif;display:block;letter-spacing:-1px;margin:4px 0}.feature>div{width:63%;z-index:1}.feature img{position:absolute;bottom:-8%;right:1%;width:40%;max-height:112%;object-fit:contain;object-position:bottom}.feature small{font-weight:700;letter-spacing:2px;color:var(--accent);font-size:11px}
+  .avatar,.avatar img{border-radius:18px;width:94px;height:94px}.now{grid-template-columns:94px minmax(0,1fr)}.statetext,.log .req,.log .get{color:var(--mut)}.avatar.working img{animation:bob .8s ease-in-out infinite alternate}
+  .state{overflow-wrap:anywhere}.log,.shotwrap,input,select,pre,.chip.on{background:var(--card2);color:var(--fg)}.shotwrap{padding:12px;min-height:96px}.log .err{color:var(--bad)}
+  button,select{padding:9px 14px;border-radius:12px}button.primary{color:var(--card);background:var(--accent)}button:disabled{opacity:.58;cursor:default}.danger{background:var(--rose);color:var(--berry);border-color:transparent;font-weight:600}.wide{width:100%;padding:12px;margin-top:10px}.kv{grid-template-columns:98px minmax(0,1fr) auto}.val{overflow-wrap:anywhere}a{color:var(--accent)}
+  #cues{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}#cues label{padding:8px;background:var(--card2);border-radius:10px}input[type=checkbox],input[type=range]{accent-color:var(--accent)}.opt{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0}.opt input{max-width:55%}
+  .log{max-height:430px}.tl{max-height:330px}.toast{background:var(--fg);color:var(--card);z-index:20}
+  @media(max-width:910px){main{grid-template-columns:1fr}.col:empty{display:none}.card{padding:17px}#plat,#clock{display:none}.feature strong{font-size:28px}main{padding:14px}.kv{grid-template-columns:82px minmax(0,1fr) auto}}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand"><div class="logo">ab</div>agent-bridge <span class="mut" id="ver"></span></div>
+  <div class="brand"><img class="logo" src="data:image/webp;base64,@@portrait@@">Agent Bridge <span class="mut" id="ver"></span></div>
   <span class="pill" id="conn"><span class="dot"></span><span id="connlbl">connecting…</span></span>
   <span class="mut" id="plat"></span>
   <span class="sp"></span>
   <span class="mut" id="clock"></span>
+  <button id="theme" onclick="theme()">Dark mode</button>
 </header>
+<nav id="tabs"><button onclick="page(0)">Bridge</button><button onclick="page(1)">Mahiru</button><button onclick="page(2)">Activity</button><button onclick="page(3)">Settings</button></nav>
 
 <main>
   <div id="tokbar" class="card full hide">
@@ -134,34 +153,24 @@ HTML = r"""<!doctype html>
   <div id="bannerSec" class="banner bad hide"></div>
   <div id="bannerHot" class="banner warn hide"></div>
 
-  <div class="col">
-    <section class="card">
+  <div class="col" id="left">
+    <div class="feature" data-page="0"><div><small>WINDOWS BRIDGE</small><strong id="heroTitle">Connecting…</strong><span id="heroInfo" class="mut">Waiting for a public tunnel</span></div><img src="data:image/webp;base64,@@hero@@" alt=""></div>
+    <div class="feature" data-page="1"><div><small>DESKTOP COMPANION</small><strong>Mahiru</strong><span class="mut">Voice, movement &amp; reactions</span></div><img src="data:image/webp;base64,@@hero@@" alt=""></div>
+    <section class="card" data-page="1"><h2>Floating companion</h2>
+    <div class="row"><button class="primary" id="showBuddy" onclick="showBuddy()">Show Mahiru</button><button onclick="liveChat()">Open live chat</button></div>
+    <p class="mut">Drag her to move. Use ↔ or the mouse wheel to resize, − to minimize, and the center button for chat. Right-click for pause and stop.</p>
+    <div class="row"><button onclick="setOption({size:245})">Small</button><button onclick="setOption({size:340})">Medium</button><button onclick="setOption({size:465})">Large</button></div></section>
+    <section class="card" data-page="1"><h2>Voice &amp; captions</h2>
+    <label class="opt">Offline voice<select id="language" onchange="setOption({language:this.value})"><option value="en">English</option><option value="ja">Japanese</option><option value="off">Mute</option></select></label>
+    <label class="opt">Volume <output id="volumeText"></output><input type="range" id="volume" min="0" max="100" oninput="$('volumeText').value=this.value+'%'" onchange="setOption({volume:+this.value})"></label>
+    <label class="opt">Speech bubbles<input type="checkbox" id="bubbles" onchange="setOption({bubbles:this.checked})"></label>
+    <label class="opt">Low battery alert<input type="checkbox" id="battery" onchange="setOption({battery:this.checked})"></label>
+    <label class="opt">Pause for Windows calls<input type="checkbox" id="call_detection" onchange="setOption({call_detection:this.checked})"></label><small id="calls" class="mut"></small></section>
+    <section class="card" data-page="0">
       <h2>Right now</h2>
       <div class="now">
         <div class="avatar idle" id="avatar">
-          <svg viewBox="0 0 120 120" aria-label="Miko">
-            <ellipse cx="60" cy="64" rx="42" ry="44" fill="#2b1f47"/>
-            <path d="M22 66 Q18 100 26 112 L36 104 Q34 84 34 70Z" fill="#2b1f47"/>
-            <path d="M98 66 Q102 100 94 112 L84 104 Q86 84 86 70Z" fill="#2b1f47"/>
-            <ellipse cx="60" cy="72" rx="33" ry="31" fill="#ffe3d3"/>
-            <path d="M24 74 Q24 48 40 38 Q60 26 80 38 Q96 48 96 74 Q90 62 84 66 Q80 54 74 64 Q68 50 60 62 Q52 50 46 64 Q40 54 36 66 Q30 60 24 74Z" fill="#3d2c63"/>
-            <path d="M58 30 Q62 18 70 21" stroke="#3d2c63" stroke-width="3" fill="none" stroke-linecap="round"/>
-            <path d="M20 66 A40 42 0 0 1 100 66" stroke="#ff86b0" stroke-width="5" fill="none"/>
-            <rect x="13" y="60" width="13" height="24" rx="6" fill="#ff86b0"/>
-            <rect x="94" y="60" width="13" height="24" rx="6" fill="#ff86b0"/>
-            <polygon points="88,42 90,47 95,47 91,50 92,55 88,52 84,55 85,50 81,47 86,47" fill="#ffd166"/>
-            <g class="open">
-              <ellipse cx="46" cy="76" rx="6" ry="8" fill="#2c1f55"/><ellipse cx="74" cy="76" rx="6" ry="8" fill="#2c1f55"/>
-              <ellipse cx="45" cy="78" rx="4" ry="5.5" fill="#7d6bff"/><ellipse cx="73" cy="78" rx="4" ry="5.5" fill="#7d6bff"/>
-              <circle cx="43.5" cy="73.5" r="2.2" fill="#fff"/><circle cx="71.5" cy="73.5" r="2.2" fill="#fff"/>
-            </g>
-            <g class="closed" stroke="#2c1f55" stroke-width="2.2" fill="none" stroke-linecap="round">
-              <path d="M40 78 Q46 82 52 78"/><path d="M68 78 Q74 82 80 78"/></g>
-            <g class="x" stroke="#2c1f55" stroke-width="2.4" fill="none" stroke-linecap="round">
-              <path d="M41 72 L50 77 L41 82"/><path d="M79 72 L70 77 L79 82"/></g>
-            <ellipse cx="38" cy="87" rx="5" ry="3" fill="#ffb7c8"/><ellipse cx="82" cy="87" rx="5" ry="3" fill="#ffb7c8"/>
-            <path d="M55 92 Q60 96 65 92" stroke="#c2405f" stroke-width="2.2" fill="none" stroke-linecap="round"/>
-          </svg>
+          <img src="data:image/webp;base64,@@portrait@@" alt="Mahiru">
         </div>
         <div>
           <span class="kindtag" id="kindtag" style="color:var(--mut)">idle</span>
@@ -173,12 +182,12 @@ HTML = r"""<!doctype html>
         <img id="shot" class="hide" alt="last screenshot the agent took"><span class="cap hide" id="shotcap"></span></div>
     </section>
 
-    <section class="card">
+    <section class="card" data-page="0">
       <h2>Activity <span class="sp"></span><span class="chips" id="chips"></span></h2>
       <ul class="tl" id="tl"><li><span></span><span></span><span class="mut">nothing yet</span><span></span></li></ul>
     </section>
 
-    <section class="card">
+    <section class="card" data-page="2">
       <h2>Audit log <span class="sp"></span><span class="mut mono" id="auditfile" style="text-transform:none;letter-spacing:0"></span></h2>
       <div class="row" style="margin-bottom:10px">
         <input id="agrep" placeholder="filter (e.g. /run, 500, upload)" style="flex:1;min-width:180px">
@@ -190,18 +199,28 @@ HTML = r"""<!doctype html>
     </section>
   </div>
 
-  <div class="col">
-    <section class="card">
+  <div class="col" id="right">
+    <section class="card" data-page="1"><h2>Reaction previews</h2><div class="row"><select id="cue"></select><button onclick="preview(+$('cue').value)">Play</button></div>
+    <button id="all" class="primary wide" onclick="preview('all')">Play all 13 reactions</button><button class="danger wide hide" id="cancel" onclick="preview('stop')">Stop preview</button><p id="progress" class="mut"></p>
+    <h2>Automatic reactions</h2><div id="cues"></div></section>
+    <section class="card" data-page="3"><h2>Developer</h2><div class="state">Cid · @cid0980</div><p class="mut">Agent Bridge · Windows 4.0.0</p><p>cid0980/agent_bridge · main · <a id="revision" href="https://github.com/cid0980/agent_bridge/commits/main" target="_blank" rel="noreferrer">@@revision@@</a></p><div class="row"><a href="https://github.com/cid0980" target="_blank" rel="noreferrer">GitHub profile</a><a href="https://github.com/cid0980/agent_bridge" target="_blank" rel="noreferrer">Project source</a></div></section>
+    <section class="card" data-page="0">
       <h2>Connection</h2>
-      <div class="kv"><span class="mut">Public URL</span><span class="val" id="url">…</span><button class="small" onclick="copyText(G.url)">Copy</button></div>
+      <div class="kv"><span class="mut">Public URL</span><span class="val" id="url">…</span><button class="small" id="urlOnly" disabled onclick="copyText(G.url)">Copy</button></div>
       <div class="kv"><span class="mut">Token</span><span class="val" id="tok">••••••••</span>
         <span class="row"><button class="small" onclick="toggleTok()">Show</button><button class="small" onclick="copyText(TOKEN)">Copy</button></span></div>
       <div class="kv"><span class="mut">Local API</span><span class="val" id="local"></span><span></span></div>
       <div class="kv"><span class="mut">Tunnel since</span><span class="val" id="since">—</span><span></span></div>
-      <div class="row" style="margin-top:12px"><button class="primary" onclick="copyAll()">Copy URL + token for the agent</button></div>
+      <div class="row" style="margin-top:12px"><button class="primary wide" id="copyAll" disabled onclick="copyAll()">Getting URL…</button></div>
+    </section>
+    <section class="card" data-page="0"><h2>Live chat <span class="sp"></span><span id="chatState" class="mut"></span></h2><div class="mut" id="chatInfo">Send a message without interrupting the conversation.</div>
+      <button class="wide" onclick="liveChat()">Open live chat on this PC</button>
+    </section>
+    <section class="card" data-page="0"><h2>Service controls</h2><div class="row"><button id="homeBuddy" onclick="showBuddy()">Show Mahiru</button><button class="danger" onclick="quitBridge()">Stop all &amp; quit</button></div>
+      <p class="mut">Quit disconnects the tunnel and stops this bridge, chat, voice and overlay. Confirm on this PC.</p>
     </section>
 
-    <section class="card">
+    <section class="card" data-page="3">
       <h2>Health</h2>
       <div class="kv"><span class="mut">Uptime</span><span class="val" id="uptime">—</span><span></span></div>
       <div class="kv"><span class="mut">Running now</span><span class="val" id="busy">—</span><span></span></div>
@@ -210,12 +229,12 @@ HTML = r"""<!doctype html>
       <div class="kv"><span class="mut">Logs</span><span class="val" id="logs" style="font-size:11.5px">—</span><span></span></div>
     </section>
 
-    <section class="card" id="errcard">
+    <section data-page="2" class="card" id="errcard">
       <h2>Server errors <span class="sp"></span><button class="small" onclick="loadErrors()">Refresh</button></h2>
       <div id="errs" class="mut">None — every failure would appear here with its full traceback.</div>
     </section>
 
-    <section id="setup" class="card hide">
+    <section data-page="3" id="setup" class="card hide">
       <h2>Setup (Windows) — you approve each one</h2>
       <p class="mut" style="margin-top:0">These open Windows Settings pages or create a login task. The bridge never turns Defender, SmartScreen or UAC off for you.</p>
       <div class="row">
@@ -224,13 +243,13 @@ HTML = r"""<!doctype html>
         <button onclick="post('/setup/autostart',{remove:true})">Remove autostart</button>
       </div>
       <div class="row" style="margin-top:12px">
-        <label><input type="checkbox" id="ov" onchange="toggleOverlay()"> show the desktop companion (Miko)</label>
+        <label><input type="checkbox" id="ov" onchange="toggleOverlay()"> show the desktop companion (Mahiru)</label>
       </div>
       <div id="setupmsg" class="mut mono" style="margin-top:8px;font-size:12px"></div>
     </section>
   </div>
 
-  <section class="card full">
+  <section data-page="2" class="card full">
     <h2>Recall store — past GUI actions <span class="sp"></span></h2>
     <div class="row">
       <input id="fw" placeholder="window contains…"><input id="fe" placeholder="element contains…">
@@ -256,7 +275,27 @@ async function raw(path,opts){opts=opts||{};opts.headers=hdr();const r=await fet
 async function api(path,opts){return (await raw(path,opts)).json()}
 function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("on"),1600)}
 function copyText(t){navigator.clipboard.writeText(t||"").then(()=>toast("Copied"))}
-function copyAll(){copyText("BRIDGE URL: "+G.url+"\nBRIDGE TOKEN: "+TOKEN+"\nHeader: X-Bridge-Token: "+TOKEN)}
+async function copyAll(){await loadStatus(); if(G.url)copyText("BRIDGE URL: "+G.url+"\nBRIDGE TOKEN: "+TOKEN+"\nHeader: X-Bridge-Token: "+TOKEN+"\n@@protocol@@")}
+function theme(change=true){let dark=localStorage.mode?localStorage.mode==="dark":matchMedia('(prefers-color-scheme: dark)').matches;if(change)dark=!dark;document.documentElement.classList.toggle('dark',dark);$('theme').textContent=dark?'Light mode':'Dark mode';if(change)localStorage.mode=dark?'dark':'light'}
+let tab=0;
+function page(n){if(tab===1&&n!==1&&G.preview)preview('stop');tab=n;document.querySelectorAll('[data-page]').forEach(el=>el.hidden=+el.dataset.page!==n);document.querySelectorAll('#tabs button').forEach((el,i)=>el.classList.toggle('here',n===i));window.scrollTo(0,0);if(TOKEN)refreshCompanion()}
+async function command(path,data={}){try{const v=await api(path,{method:'POST',body:JSON.stringify(data)});if(!v.ok)throw Error(v.error||'Unavailable');return v}catch(e){toast(String(e));return null}}
+async function liveChat(){if(await command('/companion/chat'))toast('Chat opened on the desktop')}
+async function quitBridge(){if(await command('/companion/quit'))toast('Confirm quit on the desktop')}
+async function showBuddy(){await post('/setup/overlay',{enabled:!$('ov').checked});await refreshSetup()}
+async function setOption(data){await command('/companion/settings',data);await refreshCompanion(true)}
+async function preview(cue){await command('/companion/preview',{cue});refreshCompanion();refreshSetup()}
+async function refreshCompanion(force=false){try{const v=await api('/companion/settings');if(!v.ok)return;
+ const a=v.attention;G.held=a.state!=='running';$('chatState').textContent=a.call_paused?'On call':a.state;$('chatInfo').textContent=`${a.unread_count} pending · ${v.replies} new replies · Agent ${v.activity.state}`;
+ $('heroTitle').textContent=G.held?'On hold':G.url?'Connected':'Connecting…';$('heroInfo').textContent=G.held?'Resume from Live Chat on this PC':G.url?'Public tunnel ready':'Waiting for a public tunnel';
+ if(!G.configured||force){const selected=$('cue').value;const o=v.options;$('language').value=o.language;$('volume').value=o.volume;$('volumeText').value=o.volume+'%';for(let id of ['battery','bubbles','call_detection'])$(id).checked=o[id];
+ $('cue').innerHTML=v.reactions.map((name,i)=>`<option value="${i+1}">${i+1}. ${esc(name)}</option>`).join('');if(selected)$('cue').value=selected;$('cues').innerHTML=v.reactions.map((name,i)=>`<label><input type="checkbox" value="${i+1}" ${o.enabled.includes(i+1)?'checked':''}> ${esc(name)}</label>`).join('');$('cues').onchange=()=>setOption({enabled:[...$('cues').querySelectorAll(':checked')].map(x=>+x.value)});G.configured=true}
+ $('calls').textContent=v.calls_available?'Windows call events available · app support varies.':'Call events unavailable or disabled. Use Pause for other calls.';
+ const [i,n]=v.preview;G.preview=!!n;$('all').classList.toggle('hide',!!n);$('cancel').classList.toggle('hide',!n);$('progress').textContent=n?`Playing ${i} of ${n}`:'Previews do not pause automation.';
+ }catch(e){}}
+theme(false);page(0);setInterval(()=>{if(TOKEN)refreshCompanion()},1500);
+const rev=$('revision');if(/^[0-9a-f]{8}$/.test(rev.textContent))rev.href='https://github.com/cid0980/agent_bridge/commit/'+rev.textContent;
+
 function toggleTok(){G.tokShown=!G.tokShown;$("tok").textContent=G.tokShown?TOKEN:"••••••••"}
 function showTokbar(){$("tokbar").classList.remove("hide");setConn("down","token needed")}
 function setTok(){TOKEN=$("tokin").value.trim();sessionStorage.setItem("tok",TOKEN);$("tokbar").classList.add("hide");boot()}
@@ -265,13 +304,14 @@ function hms(ts){const d=new Date(ts*1000);return d.toLocaleTimeString([], {hour
 function ago(s){s=Math.max(0,Math.round(s));return s<60?s+"s ago":s<3600?Math.round(s/60)+"m ago":Math.round(s/3600)+"h ago"}
 function dur(s){s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+"h ":"")+m+"m"}
 async function post(path,body){try{const r=await api(path,{method:"POST",body:JSON.stringify(body)});
-  $("setupmsg").textContent=JSON.stringify(r).slice(0,400);refreshSetup();return r}catch(e){$("setupmsg").textContent="error: "+e}}
+  $("setupmsg").textContent=r.error||"Updated";refreshSetup();return r}catch(e){$("setupmsg").textContent="error: "+e}}
 
 async function loadStatus(){
   const s=await api("/status");
   $("ver").textContent="v"+(s.version||"");
   $("plat").textContent=(s.platform||"")+(s.session?" · "+s.session:"");
-  G.url=s.tunnel_url||"";
+  G.url=/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(s.tunnel_url||'')?s.tunnel_url:'';
+  $('copyAll').disabled=$('urlOnly').disabled=!G.url;$('copyAll').textContent=G.url?'Copy URL + token':'Getting URL…';
   $("url").textContent=G.url||"(no tunnel yet — local only)";
   $("local").textContent=location.origin;
   $("since").textContent=s.tunnel_since||"—";
@@ -298,7 +338,7 @@ async function loadStatus(){
   if((s.platform||"")==="windows"){$("setup").classList.remove("hide");refreshSetup()}
   return s;
 }
-async function refreshSetup(){try{const o=await api("/setup/overlay");$("ov").checked=!!o.enabled}catch(e){}}
+async function refreshSetup(){try{const o=await api("/setup/overlay");$("ov").checked=!!o.enabled;$("showBuddy").textContent=$("homeBuddy").textContent=o.enabled?"Stop Mahiru":"Show Mahiru"}catch(e){}}
 async function toggleOverlay(){await post("/setup/overlay",{enabled:$("ov").checked})}
 
 function renderNow(a){
@@ -330,7 +370,7 @@ async function tick(){
     renderNow(a);
     if(a.last_shot_ts&&a.last_shot_ts!==G.shotTs){G.shotTs=a.last_shot_ts;loadShot()}
     if(G.shotTs) $("shotcap").textContent="what the agent saw · "+ago(Date.now()/1000-G.shotTs);
-    setConn(a.busy>0?"busy":"live", a.busy>0?"working":"online");
+    setConn(G.held||a.busy>0?"busy":"live", G.held?"paused":a.busy>0?"working":"online");
   }catch(e){ if((""+e).indexOf("401")<0) setConn("down","offline") }
 }
 async function loadShot(){
@@ -352,14 +392,14 @@ function renderTimeline(){
     return `<li><span class="t">${hms(e.ts)}</span><span class="k" style="background:var(--k-${esc(e.kind)},#94a3b8)"></span>
       <span class="x">${esc(e.text)}</span>${b}</li>`}).join("");
 }
-async function loadAudit(){
+async function loadAudit(){if(G.held)return;
   try{const q=new URLSearchParams({lines:$("alines").value});const g=$("agrep").value.trim();if(g)q.set("grep",g);
     const r=await api("/admin/audit?"+q);const box=$("audit");const atBottom=box.scrollTop+box.clientHeight>=box.scrollHeight-20;
     box.innerHTML=(r.lines||[]).map(l=>{const c=/ err=| -> 5\d\d| RES 5\d\d| -> 4\d\d| RES 4\d\d/.test(l)?"err":/ REQ /.test(l)?"req":/ RES /.test(l)?"res":"get";
       return `<div class="${c}">${esc(l)}</div>`}).join("")||'<span class="mut">empty</span>';
     if(atBottom)box.scrollTop=box.scrollHeight}catch(e){}
 }
-async function loadErrors(){
+async function loadErrors(){if(G.held)return;
   try{const r=await api("/admin/errors?limit=8");const items=(r.errors||[]).slice().reverse();
     $("errs").innerHTML=items.length?items.map(e=>`<details><summary><b>${esc(e.error)}</b><br><span class="mut">${esc(e.ts)} · ${esc(e.method)} ${esc(e.path)} · ${esc(e.where)} · id ${esc(e.request_id)}</span></summary><pre>${esc(e.traceback)}</pre></details>`).join("")
       :'<span class="mut">None — every failure would appear here with its full traceback.</span>'}catch(e){}
@@ -382,10 +422,10 @@ async function loadSummary(){
 let started=false;
 async function boot(){
   try{await loadStatus();}catch(e){ if((""+e).indexOf("401")<0){setConn("down","offline");setTimeout(boot,2000)} return }
-  loadAudit();loadErrors();tick();
+  refreshCompanion(true);loadAudit();loadErrors();tick();
   if(started)return; started=true;
   setInterval(tick,1500);
-  setInterval(()=>{loadStatus().catch(()=>{})},10000);
+  setInterval(()=>{loadStatus().catch(()=>{G.url="";$("copyAll").disabled=$("urlOnly").disabled=true;$("copyAll").textContent="Getting URL…"})},3000);
   setInterval(()=>{if($("aauto").checked)loadAudit()},4000);
   setInterval(loadErrors,15000);
   $("agrep").addEventListener("keydown",e=>{if(e.key==="Enter")loadAudit()});
@@ -401,3 +441,10 @@ setInterval(()=>{$("clock").textContent=new Date().toLocaleTimeString()},1000);
 </body>
 </html>
 """
+
+import base64, json
+from companion_state import ASSETS, PROTOCOL
+for marker, name in [('portrait','portrait.webp'),('hero','greeting.webp')]:
+    HTML = HTML.replace('@@'+marker+'@@',base64.b64encode((ASSETS/name).read_bytes()).decode())
+rev=ASSETS/'revision.txt'
+HTML=HTML.replace('@@revision@@',rev.read_text().strip()[:8] if rev.exists() else 'Source build').replace('@@protocol@@',json.dumps(PROTOCOL)[1:-1])

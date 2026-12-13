@@ -2592,7 +2592,7 @@ echo waiting for parent %PID_% to exit >> "%LOG%"
 set /a n=0
 :waitloop
 set /a n+=1
-tasklist /FI "PID eq %PID_%" 2>nul | findstr /I "%PID_%" >nul
+tasklist /FI "PID eq %PID_%" /NH 2>nul | findstr /I "%PID_%" >nul
 if not errorlevel 1 (
   if %n% lss 45 ( timeout /t 2 /nobreak >nul & goto waitloop )
   echo parent still alive after 90s, killing >> "%LOG%"

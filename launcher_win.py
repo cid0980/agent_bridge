@@ -214,6 +214,10 @@ def start_bridge(token: str, host: str, port: int) -> None:
         try:
             import bridge_v3        # builds the FastAPI app with this token
             import uvicorn
+            # Tell the bridge the port it is really bound to (#PORT1) — the
+            # launcher may have moved off 8765 if another copy held it.
+            bridge_v3._BOUND_PORT = port
+            bridge_v3.PORT = port
             # log_config=None: uvicorn's own loggers propagate to our root
             # handler, so its errors land in agent_bridge.log instead of
             # only the console window nobody can read remotely (#L1).
@@ -592,6 +596,39 @@ def run_overlay(stop_evt: threading.Event, host: str = HOST, port: int = PORT,
 
 
 # ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- single instance
+_MUTEX_HANDLE = None
+
+
+def _acquire_single_instance():
+    """Hold a named mutex for the life of the process (#DUP1).
+
+    Returns the handle (kept alive by a module global — closing it would release
+    the lock) or None if another copy already holds it. On non-Windows this is a
+    no-op that always succeeds, so the module stays importable elsewhere.
+    """
+    global _MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        name = "Local\\agent-bridge-single-instance"   # Local\ = per session,
+        # no admin needed. Global\ would need elevation and fail for normal users.
+        handle = kernel32.CreateMutexW(None, True, name)
+        last = kernel32.GetLastError()
+        if not handle:
+            return True                        # can't tell — don't block the user
+        if last == 183:                        # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return None
+        _MUTEX_HANDLE = handle
+        return handle
+    except Exception:
+        return True                            # fail open, never lock the user out
+
+
 def main() -> None:
     # Onefile bootloader safety: never let a child process re-run main().
     try:
@@ -602,6 +639,26 @@ def main() -> None:
 
     log_path = _setup_logging()
     os.environ["BRIDGE_LOG_FILE"] = str(log_path)          # shown in /status
+
+    # ---- single-instance guard (#DUP1) ---------------------------------
+    # Two copies used to run side by side without complaint. The loser silently
+    # bumped to the next free port, kept a working companion window, and served
+    # nothing — while the dashboard kept saying "online" for the instance that
+    # owned no tunnel. Made an entire debugging session chase the wrong process.
+    _mutex = _acquire_single_instance()
+    if _mutex is None:
+        msg = ("Another agent-bridge is already running.\n\n"
+               "Close it first (Task Manager -> end every 'agent_bridge' / "
+               "'FINAL_MAHIRU' process), or use that running copy.\n\n"
+               "This window will close in 15 seconds.")
+        log.warning("another instance is running — refusing to start a second one")
+        print(msg)
+        try:
+            time.sleep(15)
+        except Exception:
+            pass
+        return
+    log.info("single-instance lock acquired")
     crash_path = _enable_crash_dumps(log_path.parent)
     log.info("=" * 62)
     log.info("agent-bridge (Windows) starting")

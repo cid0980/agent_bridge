@@ -2558,6 +2558,150 @@ def overlay_set(body: dict):
     return {"enabled": enabled}
 
 
+# ---------- ♻ SELF-UPDATE (#KILL1) ----------
+# Why this is not just "taskkill then start": the exe that serves these requests
+# cannot replace itself. Three failure modes, proved the hard way:
+#   1. any launcher started from /run is a CHILD of this process, so taskkill /T
+#      takes it down mid-script;
+#   2. the running image is locked, so a copy issued before the kill silently
+#      fails and the relaunch starts the OLD build (looks like success);
+#   3. port 8765 decides who owns the tunnel, so a surviving instance keeps the
+#      URL while the new build sits on 8766 with no tunnel.
+# The fix is to hand the work to a process we do not own: a .cmd written to
+# %TEMP% and launched through WMI (Win32_Process.Create), which re-parents it to
+# WmiPrvSE so killing this process tree cannot touch it. It then waits, kills
+# us, copies to a FRESH filename (never the locked one), and starts that.
+
+class UpdateBody(BaseModel):
+    url: str | None = None          # optional download URL; default = latest release
+    restart: bool = True            # False = swap the file but leave this process up
+    verify_sha256: str | None = None
+
+
+_UPDATE_SCRIPT = r"""@echo off
+setlocal
+set LOG=%~dp0ab_update.log
+echo ===== update start %DATE% %TIME% > "%LOG%"
+set "OLD={old}"
+set "NEW={new}"
+set "SRC={src}"
+set "PID_={pid}"
+if not exist "%SRC%" ( echo ERROR source missing >> "%LOG%" & exit /b 1 )
+for /f "tokens=*" %%i in ('dir /b /o:n "%SRC%"') do set "SIZECHK=%%~zi"
+echo waiting for parent %PID_% to exit >> "%LOG%"
+set /a n=0
+:waitloop
+set /a n+=1
+tasklist /FI "PID eq %PID_%" 2>nul | findstr /I "%PID_%" >nul
+if not errorlevel 1 (
+  if %n% lss 45 ( timeout /t 2 /nobreak >nul & goto waitloop )
+  echo parent still alive after 90s, killing >> "%LOG%"
+)
+taskkill /PID %PID_% /F /T >> "%LOG%" 2>&1
+timeout /t 3 /nobreak >nul
+echo copying to fresh name >> "%LOG%"
+set /a n=0
+:copyloop
+set /a n+=1
+copy /Y "%SRC%" "%NEW%" >> "%LOG%" 2>&1
+if errorlevel 1 (
+  if %n% lss 20 ( timeout /t 2 /nobreak >nul & goto copyloop )
+  echo COPY FAILED after %n% attempts >> "%LOG%"
+  exit /b 2
+)
+echo copy ok after %n% attempts >> "%LOG%"
+for %%A in ("%NEW%") do echo new size %%~zA >> "%LOG%"
+timeout /t 1 /nobreak >nul
+echo launching %NEW% >> "%LOG%"
+start "" "%NEW%"
+echo ===== update done %DATE% %TIME% >> "%LOG%"
+"""    
+
+_UPDATE_LOG = Path(tempfile.gettempdir()) / "ab_update.log"
+
+
+@app.post("/self-update", dependencies=[Depends(auth)])
+def self_update(body: UpdateBody):
+    """Download a new build and restart into it without stranding the session.
+
+    The swap runs in a detached .cmd (see the block comment): it survives this
+    process being killed, copies to a NEW filename, and launches that. Poll
+    /health afterwards — a new tunnel URL appears, which is expected because the
+    tunnel belongs to the process.
+
+    Body: {"url": "https://…/agent_bridge.exe", "restart": true}
+    """
+    if not _IS_WIN:
+        raise HTTPException(400, "self-update is Windows-only for now")
+    import urllib.request
+    url = body.url or "https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe"
+    tmp = Path(tempfile.gettempdir())
+    src = tmp / f"ab_update_{int(time.time())}.exe"
+    try:
+        with urllib.request.urlopen(url, timeout=180) as r, open(src, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except Exception as e:
+        raise HTTPException(502, f"download failed: {e}")
+    size = src.stat().st_size
+    if size < 10 * 2 ** 20:
+        src.unlink(missing_ok=True)
+        raise HTTPException(502, f"downloaded file too small ({size} bytes) — not a build")
+    if body.verify_sha256:
+        import hashlib
+        h = hashlib.sha256(src.read_bytes()).hexdigest()
+        if h.lower() != body.verify_sha256.lower():
+            src.unlink(missing_ok=True)
+            raise HTTPException(409, f"sha256 mismatch: got {h}")
+    old = Path(sys.executable) if getattr(sys, "frozen", False) else Path.cwd() / "bridge_v3.py"
+    new = old.with_name(f"{old.stem}_v{int(time.time())}{old.suffix}")
+    cmd_path = tmp / "ab_update.cmd"
+    cmd_path.write_text(_UPDATE_SCRIPT.format(old=old, new=new, src=src, pid=os.getpid()),
+                        encoding="utf-8")
+    launched = False
+    why = ""
+    if not body.restart:
+        return {"ok": True, "downloaded": str(src), "bytes": size,
+                "old": str(old), "new": str(new), "restart": False,
+                "note": "restart=false — file verified and kept, nothing was replaced"}
+    try:
+        # WMI Create re-parents the process to WmiPrvSE.exe, so it is NOT a
+        # descendant of this one and survives our process tree being killed.
+        ps = (f'Invoke-CimMethod -ClassName Win32_Process -MethodName Create '
+              f'-Arguments @{{CommandLine=\'cmd.exe /c ""{cmd_path}""\'}} | '
+              f'Select-Object -ExpandProperty ProcessId')
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=25)
+        launched = r.returncode == 0
+        why = (r.stdout or "").strip()[:200] or (r.stderr or "").strip()[:200]
+    except Exception as e:
+        why = str(e)[:200]
+    if not launched:
+        # fall back to a detached direct spawn; worse isolation, still correct order
+        try:
+            subprocess.Popen(["cmd.exe", "/c", str(cmd_path)],
+                             creationflags=0x00000008 | 0x00000200,  # DETACHED|NEW_GROUP
+                             close_fds=True)
+            launched = True
+            why = "WMI unavailable; used detached spawn"
+        except Exception as e:
+            raise HTTPException(500, f"could not launch updater: {e}")
+    return {"ok": True, "downloaded": str(src), "bytes": size,
+            "old": str(old), "new": str(new), "updater": str(cmd_path),
+            "log": str(_UPDATE_LOG), "launched": launched, "detail": why,
+            "note": "this process will exit in a few seconds; a NEW tunnel URL "
+                    "will appear because the tunnel belongs to the process"}
+
+
+@app.get("/self-update/log", dependencies=[Depends(auth)])
+def self_update_log():
+    """Tail of the last self-update attempt (survives the restart)."""
+    p = _UPDATE_LOG
+    if not p.exists():
+        return {"exists": False, "log": ""}
+    return {"exists": True, "path": str(p),
+            "log": p.read_text(encoding="utf-8", errors="replace")[-4000:]}
+
+
 # ---------- 🖥 LOCAL WEB DASHBOARD (the user-friendly UI) ----------
 from fastapi.responses import HTMLResponse, RedirectResponse  # noqa: E402
 try:
@@ -2732,8 +2876,26 @@ def status():
                            if sid.value == 0 else f"session {sid.value}")
         except Exception:
             pass
+    # Which port are we ACTUALLY bound to, and does a public URL exist? (#PORT1)
+    # A second instance used to start on the next free port with no tunnel while
+    # the dashboard still said "online" — the wrong process got debugged for an
+    # hour. Report the truth so the mismatch is visible at a glance.
+    try:
+        bound_port = _BOUND_PORT if "_BOUND_PORT" in globals() else PORT
+    except Exception:
+        bound_port = PORT
+    public_url = None
+    try:
+        p = Path(os.environ.get("APPDATA", str(Path.home()))) / "agent-bridge" / "tunnel.url"
+        if p.exists():
+            public_url = p.read_text(encoding="utf-8", errors="replace").strip() or None
+    except Exception:
+        pass
     out: dict = {"version": BRIDGE_VERSION, "uptime_s": int(time.time() - STARTED),
                  "pid": os.getpid(), "session": session,
+                 "port": bound_port, "public_url": public_url,
+                 # a bridge with no tunnel row is NOT "online" to the outside world
+                 "tunnel": bool(public_url),
                  "wayland": _is_wayland(), "hot_tools": list(_HOT_TOOLS),
                  "busy": BUSY["n"],
                  "logs": {"audit": str(AUDIT_LOG), "errors": str(ERRORS_LOG),
@@ -3189,6 +3351,8 @@ if __name__ == "__main__":
     print("  FF : /ff/tabs /ff/click /ff/close /ff/js  (Marionette, no pixels)")
     print("  MEM: /mem/log /mem/query /mem/summary  (local recall store)")
     print("  INFO: /status · /safe-kill · /tools/add")
+    print("  UPDATE: POST /self-update  (downloads latest release, swaps to a new")
+    print("          filename via a detached updater, relaunches — see #KILL1)")
     if _IS_WIN:
         print("  SETUP: /setup/security /setup/autostart  (opens pages; disables nothing)")
     print("  audit log:", AUDIT_LOG)

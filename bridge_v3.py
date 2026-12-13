@@ -1508,6 +1508,10 @@ class ShotOpts(BaseModel):
     window: str | None = None       # Windows: crop to this window (title substring) (#SHOT1)
     handle: int | None = None       # Windows: …or to this window handle
     focus: bool = False             # bring that window to the front first
+    keep_overlay: bool = False      # do NOT hide the companion for this grab
+                                    # (verification/debugging only — the default
+                                    # hide exists to stop the monitor showing a
+                                    # picture of itself, see #DPI3)
 
 
 def _remember_shot(blob: bytes) -> None:
@@ -1526,13 +1530,15 @@ def _remember_shot(blob: bytes) -> None:
         pass
 
 
-def _overlay_hidden_for_shot():
+def _overlay_hidden_for_shot(keep: bool = False):
     """Context manager: hide the desktop-companion window while we grab the
     screen, so (a) the agent's screenshots never contain the companion and
     (b) the companion's own monitor can't show a recursive mirror of itself.
     Silently does nothing if the overlay isn't running."""
     class _H:
         def __enter__(self):
+            if keep:
+                return self
             try:
                 import overlay_char
                 overlay_char.hide_for_capture()
@@ -1540,6 +1546,8 @@ def _overlay_hidden_for_shot():
                 pass
             return self
         def __exit__(self, *exc):
+            if keep:
+                return False
             try:
                 import overlay_char
                 overlay_char.show_after_capture()
@@ -1564,7 +1572,7 @@ def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
                 meta["focus_warning"] = f.get("why")
             time.sleep(0.15)
     dest = Path(tempfile.gettempdir()) / f"shot_{int(time.time() * 1000)}.png"
-    with _overlay_hidden_for_shot():
+    with _overlay_hidden_for_shot(keep=bool(o.keep_overlay)):
         _do_screenshot(dest)
     raw = dest.read_bytes()
     try:
@@ -1628,10 +1636,12 @@ def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
 @app.get("/gui/screenshot", dependencies=[Depends(auth)])
 def screenshot(region: str | None = None, format: str = "png",
                quality: int = 75, max_width: int | None = None, scale: float = 1.0,
-               window: str | None = None, handle: int | None = None, focus: bool = False):
+               window: str | None = None, handle: int | None = None, focus: bool = False,
+               keep_overlay: bool = False):
     blob, mime, _ = _capture(ShotOpts(region=region, format=format, quality=quality,
                                       max_width=max_width, scale=scale, window=window,
-                                      handle=handle, focus=focus))
+                                      handle=handle, focus=focus,
+                                      keep_overlay=keep_overlay))
     dest = Path(tempfile.gettempdir()) / f"out_{int(time.time() * 1000)}"
     dest = dest.with_suffix(".jpg" if mime == "image/jpeg" else ".png")
     dest.write_bytes(blob)

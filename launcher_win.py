@@ -23,6 +23,37 @@ PyInstaller builds this file into agent_bridge.exe (see agent_bridge.spec).
 
 from __future__ import annotations
 
+
+def _early_dpi_awareness() -> None:
+    """Declare per-monitor DPI awareness before ANY window exists.
+
+    Windows virtualises DPI-unaware processes: a 300x254 window is stretched
+    to 450x381 at 150% and, worse, mss calls SetProcessDPIAware() halfway
+    through the process's life (on the first screenshot), which snaps the
+    window back to 300x254 and jumps it across the screen. Declaring awareness
+    up front makes the desktop companion keep one size and one position for
+    the entire session (#DPI1).
+    """
+    import sys as _sys
+    if _sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(
+                wintypes.HANDLE(-4))          # PER_MONITOR_AWARE_V2
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_early_dpi_awareness()
+
 import faulthandler
 import json
 import logging

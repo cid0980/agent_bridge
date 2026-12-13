@@ -28,13 +28,155 @@ Preview without the bridge:   python overlay_char.py --demo
 from __future__ import annotations
 
 import base64
+import io
 import math
 import sys
 import time
 import tkinter as tk
 from typing import Callable
 
+# --------------------------------------------------------------------------
+# HiDPI (#DPI1). The art is drawn for a 300x254 *logical* box. On a 150%
+# display we want that box to occupy 450x381 *physical* pixels — big and
+# crisp. The ONLY way to get that reliably is:
+#   1. declare the process DPI-aware BEFORE any window exists, so Windows
+#      never virtualises us (no surprise 1.5x stretch, no snapping when mss
+#      flips awareness mid-life), and
+#   2. draw everything at an explicit device scale.
+# Both happen at import/startup, before Tk is touched.
+# --------------------------------------------------------------------------
 W, H = 300, 254          # band: 0..44 live bubble, scene: 50..254 baked frames
+SCALE = 1.0              # device pixels per logical pixel (set by _dpi_setup)
+
+
+def _dpi_setup() -> float:
+    """Become per-monitor DPI aware and return the primary display scale.
+
+    Must run before tk.Tk() is created. Safe to call more than once; safe to
+    call on non-Windows (returns 1.0 there).
+    """
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        try:
+            # -4 = PER_MONITOR_AWARE_V2 (Win10 1703+)
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(
+                wintypes.HANDLE(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        # now that we are aware, GetDpiForSystem tells the truth
+        try:
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+        except Exception:
+            hdc = ctypes.windll.user32.GetDC(0)
+            dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+            ctypes.windll.user32.ReleaseDC(0, hdc)
+        return max(1.0, float(dpi) / 96.0)
+    except Exception:
+        return 1.0
+
+
+def _px(v: float) -> int:
+    """Logical → device pixels for the current display scale."""
+    return int(round(v * SCALE))
+
+
+class _ScaledCanvas:
+    """A tk.Canvas that accepts LOGICAL coordinates and multiplies them by the
+    display scale on the way in. Fonts are left alone: Tk sizes them in points,
+    which already grow with the monitor DPI. This lets every bit of drawing
+    code below stay written against the 300x254 design grid."""
+
+    def __init__(self, cv, s: float):
+        self._cv, self._s = cv, s
+
+    # -- helpers ---------------------------------------------------------
+    def __getattr__(self, name):
+        return getattr(self._cv, name)
+
+    def _c(self, v):
+        return v * self._s if isinstance(v, (int, float)) else v
+
+    def _kw(self, kw):
+        if "width" in kw and isinstance(kw["width"], (int, float)):
+            kw = dict(kw)
+            kw["width"] = max(1, int(round(kw["width"] * self._s)))
+        return kw
+
+    @staticmethod
+    def _flat(args):
+        """create_line/polygon accept either x1,y1,x2,y2 or a single sequence."""
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            return list(args[0]), True
+        return list(args), False
+
+    # -- coordinate-bearing primitives -----------------------------------
+    def create_rectangle(self, x1, y1, x2, y2, **kw):
+        return self._cv.create_rectangle(self._c(x1), self._c(y1), self._c(x2),
+                                         self._c(y2), **self._kw(kw))
+
+    def create_oval(self, x1, y1, x2, y2, **kw):
+        return self._cv.create_oval(self._c(x1), self._c(y1), self._c(x2),
+                                    self._c(y2), **self._kw(kw))
+
+    def create_text(self, x, y, **kw):
+        return self._cv.create_text(self._c(x), self._c(y), **self._kw(kw))
+
+    def create_image(self, x, y, **kw):
+        return self._cv.create_image(self._c(x), self._c(y), **self._kw(kw))
+
+    def create_line(self, *args, **kw):
+        pts, flat = self._flat(args)
+        pts = [self._c(v) for v in pts]
+        return self._cv.create_line(*pts, **self._kw(kw))
+
+    def create_polygon(self, *args, **kw):
+        pts, flat = self._flat(args)
+        pts = [self._c(v) for v in pts]
+        return self._cv.create_polygon(*pts, **self._kw(kw))
+
+    def coords(self, item, *args):
+        if not args:
+            return self._cv.coords(item)
+        return self._cv.coords(item, *[self._c(v) for v in args])
+
+    def bbox(self, *args):
+        r = self._cv.bbox(*args)
+        return tuple(int(round(v / self._s)) for v in r) if r else r
+
+
+# Per-monitor DPI awareness has to be declared before Tk creates a window.
+# Declaring it here (import time, same process as the bridge) also stops mss's
+# later SetProcessDPIAware() from changing the truth mid-life — which is what
+# made the companion shrink and jump the first time the agent took a shot.
+SCALE = _dpi_setup()
+
+
+def _scaled_photo(b64: str):
+    """Load an embedded frame at the display's device size via PIL.
+
+    Tk's PhotoImage can only zoom by whole integers, which would give ×2 = 200%
+    on a 150% screen (too big) or ×1 (blurry). PIL resamples properly, so the
+    character is genuinely crisp at any scale. Falls back to a plain photo if
+    Pillow is unavailable — the result is smaller, never broken.
+    """
+    if SCALE <= 1.01:
+        return tk.PhotoImage(data=b64)
+    try:
+        from PIL import Image
+        import base64 as _b64mod
+        im = Image.open(io.BytesIO(_b64mod.b64decode(b64)))
+        im = im.resize((_px(im.width), _px(im.height)), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return tk.PhotoImage(data=_b64mod.b64encode(buf.getvalue()).decode("ascii"))
+    except Exception:
+        return tk.PhotoImage(data=b64)
 KEY = "#010203"            # transparent colour key (Windows)
 BAND_H = 50                # live speech-bubble strip on top
 
@@ -131,7 +273,9 @@ class AgentBuddy:
         self.root, self.get_state = root, get_state
         self.on_hide, self.on_open = on_hide, on_open
         bg = KEY if transparent else "#e9edf7"
-        self.cv = tk.Canvas(root, width=W, height=H, highlightthickness=0, bg=bg)
+        self.cv = tk.Canvas(root, width=_px(W), height=_px(H),
+                            highlightthickness=0, bg=bg)
+        self.cv = _ScaledCanvas(self.cv, SCALE)
         self.cv.pack()
         self.t = 0
         self.mode = "idle"
@@ -167,7 +311,7 @@ class AgentBuddy:
         self._frames = {}
         for name, b64 in MAHIRU_PNG_B64.items():
             try:
-                self._frames[name] = tk.PhotoImage(data=b64)
+                self._frames[name] = _scaled_photo(b64)
             except Exception:
                 pass
         self._img_item = c.create_image(0, BAND_H, anchor="nw",
@@ -255,7 +399,7 @@ class AgentBuddy:
         try:
             img = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
             w, h = img.width(), img.height()
-            f = max(1, math.ceil(max(w / 124.0, h / 66.0)))
+            f = max(1, math.ceil(max(w / 128.0, h / 68.0)))
             self._shot_img = img.subsample(f, f) if f > 1 else img
         except Exception:
             self._shot_img = None
@@ -276,29 +420,30 @@ class AgentBuddy:
         if m in ("idle",):
             for i, (zx, zy, sz) in enumerate(((262, 104, 8), (271, 93, 10), (282, 80, 12))):
                 if (self.t // 6 + i) % 3 != 0:
-                    c.create_text(zx, zy - (self.t % 6), text="z", font=_font(sz, bold=True),
-                                  fill="#8a93b8", tags="dyn")
+                    c.create_text(zx, zy + BAND_H - (self.t % 6), text="z",
+                                  font=_font(sz, bold=True), fill="#8a93b8", tags="dyn")
         if m in ("command", "type", "keys"):
             # keys light up on Mahiru's painted keyboard while she types
             for i in range(3):
                 kx = 160 + ((self.t * 37 + i * 53) % 120)
-                ky = 190 + ((self.t * 11 + i * 7) % 9)
+                ky = 190 + BAND_H + ((self.t * 11 + i * 7) % 9)
                 c.create_oval(kx - 2, ky - 2, kx + 2, ky + 2, fill="#5b8fd6",
                               outline="", tags="dyn")
             if self.t % 4 == 0:
                 for i in range(2):
                     x = 150 + ((self.t * 13 + i * 29) % 60)
-                    c.create_text(x, 172 - (self.t % 4) * 2, text="♪" if i else "·",
+                    c.create_text(x, 172 + BAND_H - (self.t % 4) * 2,
+                                  text="♪" if i else "·",
                                   font=_font(8), fill="#a5b4fc", tags="dyn")
         if m == "idle":
             self._steam()
         if m == "error" and int(now * 10) % 2:
             # brief white flash behind the monitor on a failure
-            c.create_rectangle(20, 92, 144, 158, fill="#ffffff", outline="", stipple="gray50",
-                               tags="dyn")
+            c.create_rectangle(15, 93 + BAND_H, 143, 161 + BAND_H, fill="#ffffff",
+                               outline="", stipple="gray50", tags="dyn")
         if m == "screenshot" and (now - self._shot_ts) < 0.35:
-            c.create_rectangle(20, 92, 144, 158, fill="#ffffff", outline="", stipple="gray50",
-                               tags="dyn")
+            c.create_rectangle(15, 93 + BAND_H, 143, 161 + BAND_H, fill="#ffffff",
+                               outline="", stipple="gray50", tags="dyn")
         # ---- bubble ---------------------------------------------------------
         self._bubble(m)
         c.tag_raise("bubble")
@@ -310,14 +455,18 @@ class AgentBuddy:
     def _steam(self):
         c = self.cv
         for i in range(2):
-            y0 = 164 - ((self.t * 2 + i * 9) % 18)
+            y0 = 164 + BAND_H - ((self.t * 2 + i * 9) % 18)
             x0 = 271 + i * 6 + math.sin((self.t + i * 3) / 3) * 2
             c.create_line(x0, y0, x0 + 2, y0 - 4, x0, y0 - 8, fill="#cfd5ea", width=2,
                           smooth=True, tags="dyn")
 
+    # Screen content lives in the frame's own 300x204 coordinate space, which
+    # sits BAND_H pixels down inside the window. THE one place that offset is
+    # applied for monitor content (see #DPI2 — it was missing before).
     def _draw_screen(self, m: str):
         c = self.cv
-        x1, y1, x2, y2 = 20, 92, 144, 158
+        x1, y1, x2, y2 = 15, 93, 143, 161          # inside the painted bezel
+        x1, y1, x2, y2 = x1, y1 + BAND_H, x2, y2 + BAND_H
         if m == "screenshot" or (m != "idle" and self._shot_img is not None
                                  and time.time() - self._shot_ts < 4):
             c.create_rectangle(x1, y1, x2, y2, fill="#0f172a", outline="", tags="dyn")
@@ -471,7 +620,9 @@ def make_window(get_state, on_hide=None, on_open=None, x=None, y=None) -> tuple[
         except Exception:
             pass
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{W}x{H}+{x if x is not None else sw - W - 16}+{y if y is not None else sh - H - 56}")
+    dw, dh = _px(W), _px(H)
+    root.geometry(f"{dw}x{dh}+{x if x is not None else sw - dw - 16}"
+                  f"+{y if y is not None else sh - dh - 56}")
     buddy = AgentBuddy(root, get_state, on_hide=on_hide, on_open=on_open, transparent=transparent)
     try:
         _WINDOWS.append(root)

@@ -1704,7 +1704,16 @@ def _p_type(text: str) -> dict:
     else:
         _ydo("type", "--", text)
         r = {"typed": len(text)}
-    _log_action("type", before, detail={"chars": len(text)}, succeeded=True)
+    # #GUI1: never report success when characters were dropped. The caller can
+    # ask for the rest, or fall back to /ui/settext.
+    complete = r.get("complete", True) and r.get("typed", len(text)) == len(text)
+    if not complete:
+        r["ok"] = False
+        r.setdefault("why", f"only {r.get('typed')} of {len(text)} characters were sent")
+        r.setdefault("hint", "re-send the missing tail, or use /ui/settext")
+    else:
+        r.setdefault("ok", True)
+    _log_action("type", before, detail={"chars": len(text)}, succeeded=complete)
     return r
 
 
@@ -1859,7 +1868,8 @@ class GuiClick(BaseModel):
 @app.post("/gui/type", dependencies=[Depends(auth)])
 def gui_type(body: GuiType):
     """{"text": "..."} — add "window": "Notepad" (or "handle") to focus and
-    verify the target first; the reply's target_window says where it went."""
+    verify the target first; the reply's target_window says where it went.
+    ok:false + typed/wanted means the receiver dropped characters (#GUI1)."""
     pinned = _pin_window(body.window, body.handle)
     return _p_type(body.text) | ({"focused": pinned} if pinned else {})
 
@@ -2827,7 +2837,7 @@ def safe_kill(body: dict):
 
 # ---------- 🩺 ONE-CALL STATUS ----------
 STARTED = time.time()
-BRIDGE_VERSION = "3.4"
+BRIDGE_VERSION = "3.5"
 
 
 def _tunnel_info() -> dict:

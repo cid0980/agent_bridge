@@ -149,6 +149,7 @@ _WHEEL_DELTA = 120
 # keyboard flags
 _KEYUP = 0x0002
 _UNICODE = 0x0004
+_TYPE_GAP = 0.004   # #GUI1: per-character settle time (s)
 
 # virtual-screen metric indices for GetSystemMetrics
 _SM_XVIRTUALSCREEN = 76
@@ -242,13 +243,29 @@ def _unicode_event(code_unit: int, up: bool) -> _INPUT:
 
 def type_text(text: str) -> dict:
     """Type any text, any language — KEYEVENTF_UNICODE sends UTF-16 code units,
-    so characters beyond the BMP (emoji, etc.) go out as their surrogate pair."""
+    so characters beyond the BMP (emoji, etc.) go out as their surrogate pair.
+
+    #GUI1: firing every code unit back-to-back made receivers drop characters
+    ("Verified reopen" arrived as "Verified "). Each event now goes out on its
+    own SendInput call with a short gap, and a failed send is retried instead of
+    raising halfway through a word. `typed` is what we actually got through."""
     data = text.encode("utf-16-le")
+    sent = 0
     for i in range(0, len(data), 2):
         unit = data[i] | (data[i + 1] << 8)
-        _send(_unicode_event(unit, False))
-        _send(_unicode_event(unit, True))
-    return {"typed": len(text)}
+        for attempt in range(3):                  # a dropped unit is recoverable
+            try:
+                _send(_unicode_event(unit, False))
+                _send(_unicode_event(unit, True))
+                sent += 1
+                break
+            except OSError:
+                if attempt == 2:
+                    return {"typed": sent, "wanted": len(text), "complete": False,
+                            "why": f"SendInput kept failing at character {sent + 1}"}
+                time.sleep(0.02)
+        time.sleep(_TYPE_GAP)                     # let the target keep up
+    return {"typed": sent, "wanted": len(text), "complete": sent == len(text)}
 
 
 # Friendly key names -> Windows virtual-key codes (mirrors the Linux _KEYCODES names)
@@ -746,7 +763,12 @@ def ui_elements(window: str | None = None, max_elements: int = 200,
                     try:
                         vp = ch.GetValuePattern()
                         if vp:
-                            item["value"] = (vp.Value or "")[:80]
+                            # #GUI3: this used to slice to 80 chars, so a long
+                            # document read back "truncated" and looked corrupt.
+                            # Keep the full value plus its real length.
+                            val = vp.Value or ""
+                            item["value"] = val
+                            item["value_len"] = len(val)
                     except Exception:
                         pass
                     out.append(item)
@@ -811,34 +833,72 @@ def ui_click(name=None, automation_id=None, control_type=None,
     if err:
         return {**err, "window": (top.Name or "")[:80]}
     label = (ctrl.Name or "")[:60]
+    # #GUI2b: Invoke() returns the moment the message is posted — a Save button
+    # whose dialog stays stacked under an overwrite prompt still reports ok:true.
+    # Record the window/handle before, act, then report whether anything changed
+    # so the caller can tell "clicked" from "clicked and it worked".
+    before_handle = int(getattr(top, "NativeWindowHandle", 0) or 0)
+    before_title = (top.Name or "")[:80]
+    before_still_there = _hwnd_alive(before_handle) if before_handle else None
+
+    def _after(via: str) -> dict:
+        out = {"ok": True, "control": label, "via": via, "matched": len(matches)}
+        # A dialog that closed is the strongest possible confirmation.
+        if before_handle and before_still_there:
+            closed = not _hwnd_alive(before_handle)
+            out["dialog_closed"] = closed
+            if closed:
+                return out
+        # Otherwise report what the window looks like now; never block on it.
+        try:
+            now_title = (top.Name or "")[:80]
+        except Exception:
+            now_title = ""
+        if now_title and now_title != before_title:
+            out["title_changed"] = True
+            out["title"] = now_title
+        out["note"] = ("click was delivered but the window is still open — "
+                       "check for a secondary dialog stacked underneath "
+                       "(/win/list) before assuming it worked")
+        return out
+
     # Prefer the semantic Invoke/Toggle/Select pattern; fall back to a real click.
     try:
         ip = ctrl.GetInvokePattern()
         if ip:
             ip.Invoke()
-            return {"ok": True, "control": label, "via": "invoke",
-                    "matched": len(matches)}
+            time.sleep(0.15)          # let the click settle before judging it
+            return _after("invoke")
     except Exception:
         pass
     try:
         tp = ctrl.GetTogglePattern()
         if tp:
             tp.Toggle()
-            return {"ok": True, "control": label, "via": "toggle"}
+            return _after("toggle")
     except Exception:
         pass
     try:
         sp = ctrl.GetSelectionItemPattern()
         if sp:
             sp.Select()
-            return {"ok": True, "control": label, "via": "select"}
+            return _after("select")
     except Exception:
         pass
     try:
         ctrl.Click(simulateMove=False)   # real pointer click at the control's centre
-        return {"ok": True, "control": label, "via": "click"}
+        time.sleep(0.15)
+        return _after("click")
     except Exception as e:
         return {"ok": False, "control": label, "why": f"no usable pattern: {e}"}
+
+
+def _hwnd_alive(hwnd) -> bool:
+    """True while the window still exists (and is a real window)."""
+    try:
+        return bool(user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
 
 
 # ======================================================================
@@ -1069,7 +1129,25 @@ def manage_window(action: str, name=None, handle=None,
         if action in _SW:
             user32.ShowWindow(hwnd, _SW[action])
         elif action == "close":
+            # #GUI2c: PostMessage(WM_CLOSE) only *asks*. A dirty Notepad answers
+            # with a save prompt and stays open, yet this used to return ok:true.
             user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+            gone = False
+            for _ in range(20):               # up to ~3 s for a clean shutdown
+                time.sleep(0.15)
+                if not user32.IsWindow(int(hwnd)):
+                    gone = True
+                    break
+            if not gone:
+                return {"ok": False, "handle": int(hwnd), "action": "close",
+                        "closed": False,
+                        "title": _title_of(hwnd)[:80],
+                        "why": "window is still open — it is probably asking to "
+                               "save. Answer the prompt (click Don't save / No), "
+                               "or send alt+f4 after focusing it.",
+                        "hint": "POST /win/list shows the prompt that appeared"}
+            return {"ok": True, "handle": int(hwnd), "action": "close",
+                    "closed": True, "title": ""}
         elif action in ("move", "resize", "moveresize"):
             cur = _rect_of(hwnd)
             nx = int(x) if x is not None else cur[0]
@@ -1289,17 +1367,56 @@ def ui_set_text(text: str, name=None, automation_id=None,
     ctrl, err = _choose(matches, name, index)
     if err:
         return {**err, "window": (top.Name or "")[:80]}
+    label = (ctrl.Name or "")[:60]
+    # --- #GUI2: SetValue can "succeed" without the app ever seeing it --------
+    # Win11 Save-As has TWO controls named "File name:": a ComboBox that Notepad
+    # actually reads and an Edit twin. SetValue on the Edit returns fine and the
+    # valuepattern readback agrees, yet the app still saves under the old name.
+    # So: write, then read the value straight back and only claim ok:true when
+    # the control really holds the text.
     try:
         vp = ctrl.GetValuePattern()
         if vp:
             vp.SetValue(text)
-            return {"ok": True, "field": (ctrl.Name or "")[:60], "via": "valuepattern"}
+            got = ""
+            for _ in range(8):                      # apps commit asynchronously
+                time.sleep(0.05)
+                try:
+                    got = vp.Value or ""
+                except Exception:
+                    got = ""
+                if got == text:
+                    break
+            if got == text:
+                return {"ok": True, "field": label, "via": "valuepattern",
+                        "readback": got[:80], "verified": True}
+            return {"ok": False, "field": label, "via": "valuepattern",
+                    "why": "value did not stick — the control accepted SetValue "
+                           "but still reports a different value",
+                    "readback": got[:80], "wanted": text[:80],
+                    "hint": "this field has a ComboBox/Edit twin; set the other "
+                            "control_type, or use /gui/click + /gui/type"}
     except Exception:
         pass
     try:
         ctrl.SetFocus()
         ctrl.SendKeys("{Ctrl}a{Delete}", waitTime=0)
         ctrl.SendKeys(text, waitTime=0)
-        return {"ok": True, "field": (ctrl.Name or "")[:60], "via": "sendkeys"}
+        got = ""
+        try:
+            vp = ctrl.GetValuePattern()
+            for _ in range(8):
+                time.sleep(0.05)
+                got = (vp.Value or "") if vp else ""
+                if got == text:
+                    break
+        except Exception:
+            got = ""
+        if got and got != text:
+            return {"ok": False, "field": label, "via": "sendkeys",
+                    "why": "typed text did not match after readback",
+                    "readback": got[:80], "wanted": text[:80]}
+        return {"ok": True, "field": label, "via": "sendkeys",
+                "readback": got[:80], "verified": bool(got)}
     except Exception as e:
         return {"ok": False, "why": f"could not set text: {e}"}

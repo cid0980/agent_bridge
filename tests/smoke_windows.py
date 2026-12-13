@@ -140,7 +140,27 @@ check("/safe-kill wildcard refused", r.status_code == 400, r.text[:200])
 # --- status --------------------------------------------------------------------
 st = c.get("/status", headers=H).json()
 check("/status session name", st.get("session") not in (None, "?"), st.get("session"))
-check("/status version", st.get("version") == "3.4", st.get("version"))
+check("/status version", st.get("version") == "3.5", st.get("version"))
+
+# --- #GUI1: type_text reports how much it actually sent ----------------------
+r = pw.type_text("")
+check("#GUI1 empty type is complete", r.get("complete") is True and r.get("typed") == 0, r)
+r = pw.type_text("Verified reopen")
+check("#GUI1 type_text reports full count",
+      r.get("typed") == len("Verified reopen") and r.get("complete") is True, r)
+
+# --- #GUI2a: ui_set_text must not claim success it cannot prove -------------
+r = pw.ui_set_text("x", name="__definitely_not_a_control__")
+check("#GUI2a missing field is ok:false", r.get("ok") is False, r)
+
+# --- #GUI2c: close reports whether the window really went away --------------
+r = pw.manage_window("close", handle=0x7FFFFFF)
+check("#GUI2c close of dead handle is ok:false", r.get("ok") is False, r)
+
+# --- #GUI3: element values are no longer sliced to 80 chars -----------------
+import inspect as _inspect  # noqa: E402
+check("#GUI3 ui_elements keeps full values",
+      "value_len" in _inspect.getsource(pw.ui_elements), "value_len missing")
 
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed")

@@ -146,7 +146,7 @@ check("linux keymap has browser keys", b._KEYCODES["browserback"] == 158)
 # --- status / activity -----------------------------------------------------------
 st = c.get("/status", headers=H).json()
 check("/status session not '?' + log paths", st["session"] != "?" and st["logs"]["audit"].endswith("audit.log")
-      and st["version"] == "3.4", {k: st.get(k) for k in ("session", "logs", "version")})
+      and st["version"] == "3.5", {k: st.get(k) for k in ("session", "logs", "version")})
 feed = c.get("/activity/feed", headers=H).json()["events"]
 check("activity feed records commands", any(e["kind"] == "command" and e["text"].startswith("Running:") for e in feed), feed[-3:])
 

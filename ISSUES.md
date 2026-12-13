@@ -487,3 +487,28 @@ Each line: what broke → why → what v3.4 does.
 (use a named tunnel for a stable one); Windows can still refuse focus in rare
 cases (now reported honestly); `uiautomation` can't see apps with no
 accessibility tree (games) — use `/shot` + `/gui/click2`.
+
+### Round 9 — the GUI handlers that said `ok:true` without checking
+
+Found by running the same three GUI scenarios five times. Every failure in runs
+1–4 traced back to one habit: **a handler fires the input and returns success
+without observing the result.** The API was not lying about errors, it was
+reporting the *attempt* as the *outcome*.
+
+| tag | what broke | root cause | fix |
+|---|---|---|---|
+| **#GUI2a** 🔴 | Save As: field verified as holding `calc_v4.txt` in **both** matching controls, `Save` clicked `ok:true`, file never created, still saved as `4053.txt` | `ui_set_text` called `SetValue` and returned `ok:true` from the call returning — never read the value back. Win11 Save As exposes **two** controls named `File name:` (ComboBox `FileNameControlHost` + Edit `1001`); SetValue on one is invisible to the app | write, then **read the value back** (8 × 50 ms, apps commit asynchronously); `ok:true` only when the control really holds the text. On mismatch: `ok:false` + `readback`/`wanted` + hint that the field has a twin |
+| **#GUI2b** 🔴 | `POST /ui/click {"name":"Save"}` → `ok:true` while a hidden `Confirm Save As` ("4053.txt already exists…") sat stacked beneath the dialog and swallowed every click | `Invoke()` returns when the message is posted, not when the dialog closes | remember the top window handle/title before acting; after, report `dialog_closed:true` when the window is gone, else `title_changed` or an explicit note that the window is still open and a secondary dialog may be underneath |
+| **#GUI2c** 🔴 | `POST /win/manage {"action":"close"}` → `ok:true` twice on a dirty Notepad that stayed open (answer: a save prompt) | `PostMessage(WM_CLOSE)` is a *request*; nothing checked afterwards | poll `IsWindow` for up to ~3 s; `ok:true`+`closed:true` only when it's really gone, else `ok:false` + the still-open title + "it is probably asking to save" |
+| **#GUI1** 🟠 | `/gui/type "Verified reopen"` landed as `Verified ` — six characters lost, `typed:14` reported anyway | all UTF-16 units fired in one unbroken burst of `SendInput` calls; receivers drop characters under that rate, and a failed send raised halfway through | each code unit on its own `SendInput` with a 4 ms settle gap, a dropped unit retried up to 3×, and an honest `typed`/`wanted`/`complete`. `/gui/type` returns `ok:false` when `complete` is false |
+| **#GUI3** 🟡 | `POST /win/tree` showed a Notepad document as 80 characters when the buffer held 132 — looked like corruption | `ui_elements` sliced every control value to 80 chars | full value + `value_len`; no silent truncation |
+
+**The lesson worth keeping:** "the API returned ok" is not evidence a GUI action
+worked. Only three things are: the control reads back the value you wrote, the
+window/dialog is actually gone, or the file exists on disk. Everything in this
+round moves the bridge from reporting attempts to reporting outcomes.
+
+Still true / not fixable here: `/win/tree` can return a cached tree for a
+window mid-transition (Explorer after a rename), so a *read* can still be stale
+even though writes are now verified — confirm against the filesystem before
+trusting a tree after a rename/move.

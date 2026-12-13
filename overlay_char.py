@@ -417,7 +417,9 @@ class AgentBuddy:
         self._draw_screen(m)
         # ---- Zzz / steam / sparkles / flash: the cute procedural extras -----
         now = time.time()
-        if m in ("idle",):
+        # Zzz only once she has actually dozed off. `m` is "idle" for the whole
+        # 25 s before that, so gate on the frame, not the mode (#ZZZ1).
+        if getattr(self, "_cur_frame", None) == "sleepy":
             for i, (zx, zy, sz) in enumerate(((262, 104, 8), (271, 93, 10), (282, 80, 12))):
                 if (self.t // 6 + i) % 3 != 0:
                     c.create_text(zx, zy + BAND_H - (self.t % 6), text="z",

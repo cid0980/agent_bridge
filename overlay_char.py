@@ -212,11 +212,11 @@ class AgentBuddy:
         if getattr(self, "_cur_frame", None) != want and self._frames.get(want):
             self._cur_frame = want
             self.cv.itemconfig(self._img_item, image=self._frames[want])
-        # ±1px jitter on error frames, like a shiver
+        # ±1px jitter on error frames, like a shiver (keep the band offset!)
         if mode == "error":
-            self.cv.coords(self._img_item, (1 if int(time.time() * 20) % 2 else -1), 0)
+            self.cv.coords(self._img_item, (1 if int(time.time() * 20) % 2 else -1), BAND_H)
         else:
-            self.cv.coords(self._img_item, 0, 0)
+            self.cv.coords(self._img_item, 0, BAND_H)
 
     # ------------------------------------------------------------- state
     def _pull(self):
@@ -246,9 +246,16 @@ class AgentBuddy:
             self._load_shot(st["shot_png"])
 
     def _load_shot(self, png: bytes):
+        """Fit the agent's screenshot into the 124x66 monitor window.
+
+        Tk can only shrink by whole integer factors (subsample), so pick the
+        smallest factor that still leaves the image bigger than the box and
+        let _draw_screen centre/clip it. Never upscale (Tk can't).
+        """
         try:
             img = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
-            f = max(1, math.ceil(max(img.width() / 124, img.height() / 66)))
+            w, h = img.width(), img.height()
+            f = max(1, math.ceil(max(w / 124.0, h / 66.0)))
             self._shot_img = img.subsample(f, f) if f > 1 else img
         except Exception:
             self._shot_img = None
@@ -425,6 +432,31 @@ def _ago(s: int) -> str:
     return f"{s // 3600}h ago"
 
 
+
+
+# ---------------------------------------------------------------- capture hooks
+# The bridge hides the companion while it takes a screenshot (see _capture in
+# bridge_v3.py). This avoids the recursion where her monitor shows a picture
+# of her monitor. Idempotent and safe to call when no window exists.
+_WINDOWS: list = []
+
+
+def hide_for_capture() -> None:
+    for w in list(_WINDOWS):
+        try:
+            w.withdraw()
+        except Exception:
+            pass
+
+
+def show_after_capture() -> None:
+    for w in list(_WINDOWS):
+        try:
+            w.deiconify()
+        except Exception:
+            pass
+
+
 def make_window(get_state, on_hide=None, on_open=None, x=None, y=None) -> tuple[tk.Tk, AgentBuddy]:
     root = tk.Tk()
     root.title("agent-bridge")
@@ -441,6 +473,10 @@ def make_window(get_state, on_hide=None, on_open=None, x=None, y=None) -> tuple[
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{W}x{H}+{x if x is not None else sw - W - 16}+{y if y is not None else sh - H - 56}")
     buddy = AgentBuddy(root, get_state, on_hide=on_hide, on_open=on_open, transparent=transparent)
+    try:
+        _WINDOWS.append(root)
+    except Exception:
+        pass
     return root, buddy
 
 

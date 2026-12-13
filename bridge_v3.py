@@ -1526,6 +1526,29 @@ def _remember_shot(blob: bytes) -> None:
         pass
 
 
+def _overlay_hidden_for_shot():
+    """Context manager: hide the desktop-companion window while we grab the
+    screen, so (a) the agent's screenshots never contain the companion and
+    (b) the companion's own monitor can't show a recursive mirror of itself.
+    Silently does nothing if the overlay isn't running."""
+    class _H:
+        def __enter__(self):
+            try:
+                import overlay_char
+                overlay_char.hide_for_capture()
+            except Exception:
+                pass
+            return self
+        def __exit__(self, *exc):
+            try:
+                import overlay_char
+                overlay_char.show_after_capture()
+            except Exception:
+                pass
+            return False
+    return _H()
+
+
 def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
     """Screenshot → (bytes, mime, meta). Crop/resize/re-encode when asked."""
     o = opts or ShotOpts()
@@ -1541,7 +1564,8 @@ def _capture(opts: ShotOpts | None = None) -> tuple[bytes, str, dict]:
                 meta["focus_warning"] = f.get("why")
             time.sleep(0.15)
     dest = Path(tempfile.gettempdir()) / f"shot_{int(time.time() * 1000)}.png"
-    _do_screenshot(dest)
+    with _overlay_hidden_for_shot():
+        _do_screenshot(dest)
     raw = dest.read_bytes()
     try:
         dest.unlink()

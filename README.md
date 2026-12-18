@@ -1,6 +1,6 @@
 # Agent Bridge 4.0 · Mahiru for Windows
 
-[Download the latest Windows EXE](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe). Close the previous instance before opening the new one. A restart changes the temporary URL. The dashboard only enables combined Copy after cloudflared registers. Keep the token private: this is full computer access.
+[Download the latest Windows EXE](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe). Close the previous instance before opening the new one. A restart changes the temporary URL. The dashboard only enables combined Copy after cloudflared registers. Keep the token private: this is full computer access. The [professional build](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge_pro.exe) is the same bridge with no companion: only a small status pill while the agent works, and nothing on the screen when it is idle.
 
 - **Bridge**: connection, activity, separate Stop Mahiru, Open live chat and Stop all & quit (confirm in the native desktop window). The latter closes the tunnel and service, not the browser. Closing the console still exits. **Settings** contains developer and build details, Windows setup and health. Dashboard theme follows Windows or your saved choice.
 - **Mahiru**: 13 previews, play all/stop, per-reaction toggles, EN/JA or mute, volume, captions, three size presets, battery alerts and Windows call pause. Drag the overlay or use ↔, wheel, minimize, restore, center chat button or right-click menu. Windows call detection is best effort via PhoneCallManager and does not cover every third-party meeting app. Check its availability under Mahiru. Use manual Pause if unavailable. A simulated incoming-call preview does not block work. Voice playback uses Windows MCI. The monitor uses illustrations, not your real screen.
@@ -111,6 +111,10 @@ cd agent_bridge
    (This always serves the latest build. Each push to main publishes a new
    `build-N` release; the 3 newest are kept, older ones auto-deleted. A per-run
    copy also sits under the **Actions** tab → latest run → **Artifacts**.)
+   Prefer no companion on the desktop? The professional build has the same
+   bridge and dashboard but shows only the agent-working status pill, and only
+   while the agent works:
+   **https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge_pro.exe**
 2. Double-click it. On first run it makes & saves a token, starts cloudflared,
    opens a **dashboard** in your browser, and copies the **URL + token** to your
    clipboard. Paste that into your agent. **Miko**, a little character at a

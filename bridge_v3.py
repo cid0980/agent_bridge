@@ -494,7 +494,8 @@ async def _audit(request: Request, call_next):
                     elif index=='all' or (type(index)==int and 1<=index<=13):
                         c.preview=list(range(1,14)) if index=='all' else [index]
                         c.preview_total=len(c.preview); c.preview_index=0
-                        _OVERLAY_OFF_FLAG.unlink(missing_ok=True)
+                        if not _PRO_BUILD:
+                            _OVERLAY_OFF_FLAG.unlink(missing_ok=True)
                     else: raise ValueError()
             else: return notice(JSONResponse({'ok':False,'error':'Unknown operation'},status_code=404))
             out['attention']=c.attention()
@@ -785,6 +786,7 @@ def _activity_end(ev: dict, status: int) -> None:
 # State dir for small UI flags (overlay on/off), per OS.
 _UI_STATE_DIR = (winmod.APP_DIR if (_IS_WIN and winmod) else STATE_DIR)
 _OVERLAY_OFF_FLAG = _UI_STATE_DIR / "overlay.off"
+_PRO_BUILD = os.environ.get("AGENT_BRIDGE_PRO") == "1"  # professional exe: no companion, never writes the flag
 from companion_state import Companion
 COMPANION = Companion(_UI_STATE_DIR)
 _RUNNING = set()
@@ -2650,13 +2652,19 @@ def shot_last():
 
 @app.get("/setup/overlay", dependencies=[Depends(auth)])
 def overlay_get():
-    """Is the floating desktop indicator enabled? (default on)."""
+    """Is the floating desktop indicator enabled? (default on).
+    The professional build has no companion: it always reports disabled and
+    never touches the flag the standard build reads."""
+    if _PRO_BUILD:
+        return {"enabled": False, "pro": True}
     return {"enabled": not _OVERLAY_OFF_FLAG.exists()}
 
 
 @app.post("/setup/overlay", dependencies=[Depends(auth)])
 def overlay_set(body: dict):
     """Turn the floating desktop indicator on/off. {"enabled": false} hides it."""
+    if _PRO_BUILD:
+        return {"enabled": False, "pro": True}   # no companion; leave the flag alone
     enabled = bool(body.get("enabled", True))
     try:
         if enabled:

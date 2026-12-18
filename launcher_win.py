@@ -12,6 +12,9 @@ Double-click the exe and it:
   5. prints URL + token in one block and copies it to the clipboard,
   6. shows the desktop companion: a little character at a desk who shows
      what the agent is doing (overlay_char.py).
+     The professional build (launcher_pro.py) skips the companion entirely
+     and shows only the agent-working status pill (status_overlay.py), and
+     only while the agent works.
 
 Everything is written to a log file next to the exe (agent_bridge.log) so a
 failed run can be diagnosed. The exe is built as a CONSOLE app so you can see
@@ -82,6 +85,7 @@ TUNNEL_URL_FILE = APP_DIR / "tunnel.url"
 TUNNEL_HISTORY_FILE = APP_DIR / "tunnel_history.json"
 TUNNEL_PIDS_FILE = APP_DIR / "cloudflared_pids.json"
 OVERLAY_OFF_FLAG = APP_DIR / "overlay.off"
+PRO_BUILD = os.environ.get("AGENT_BRIDGE_PRO") == "1"   # professional build (launcher_pro.py)
 
 HOST = "127.0.0.1"
 PORT = 8765                      # may be bumped to a free port at startup
@@ -607,6 +611,49 @@ def run_overlay(stop_evt: threading.Event, host: str = HOST, port: int = PORT,
         pass
 
 
+# ------------------------------------------- professional status pill
+def run_status_overlay(stop_evt: threading.Event, host: str = HOST,
+                       port: int = PORT, token: str = "") -> None:
+    """The professional build's only desktop window: the agent-working pill
+    (status_overlay.py). No artwork, no voice, no chat — and nothing on the
+    screen while the agent is idle. Double-click opens the dashboard, and the
+    dashboard's "Stop all & quit" still gets its native confirmation here
+    (the companion window does that in the standard build)."""
+    try:
+        import tkinter as tk  # noqa: F401
+        import status_overlay
+    except Exception as e:
+        log.warning("status overlay unavailable (%s)", e)
+        while not stop_evt.is_set():
+            time.sleep(0.5)
+        return
+    try:
+        import bridge_v3
+    except Exception:
+        bridge_v3 = None
+
+    def get_status() -> dict:
+        if bridge_v3 is None:
+            return {"busy": 0, "last_ts": 0.0, "text": ""}
+        return {"busy": bridge_v3.BUSY["n"],
+                "last_ts": bridge_v3.LAST_ACTION["ts"] or 0.0,
+                "text": bridge_v3.LAST_ACTION.get("target") or ""}
+
+    def tick(root) -> None:
+        if bridge_v3 is None or not bridge_v3.COMPANION.quit_requested:
+            return
+        bridge_v3.COMPANION.quit_requested = False
+        from tkinter import messagebox
+        if messagebox.askyesno("Stop agent-bridge",
+                               "Stop the bridge and close the tunnel?",
+                               parent=root):
+            stop_evt.set()
+
+    status_overlay.run(get_status,
+                       on_open=lambda: open_dashboard(host, port, token),
+                       stop_evt=stop_evt, tick=tick)
+
+
 # ---------------------------------------------------------------- main
 # ---------------------------------------------------------------- single instance
 _MUTEX_HANDLE = None
@@ -736,11 +783,18 @@ def main() -> None:
     stop_evt = threading.Event()
     import atexit
     atexit.register(lambda: tunnel and tunnel.terminate())
-    log.info("Running. Your desktop companion shows what the agent is doing "
-             "(right-click her to hide; turn her back on in the dashboard). "
-             "Close this window to stop.")
+    if PRO_BUILD:
+        log.info("Running (professional): nothing on the desktop while idle "
+                 "— the status pill appears only while the agent works. "
+                 "Close this window to stop.")
+        runner = run_status_overlay
+    else:
+        log.info("Running. Your desktop companion shows what the agent is doing "
+                 "(right-click her to hide; turn her back on in the dashboard). "
+                 "Close this window to stop.")
+        runner = run_overlay
     try:
-        run_overlay(stop_evt, HOST, PORT, token)
+        runner(stop_evt, HOST, PORT, token)
     except KeyboardInterrupt:
         pass
     finally:

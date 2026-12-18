@@ -1,14 +1,17 @@
 name: build-windows-exe
 
-# Builds agent_bridge.exe on a real Windows runner (this is why the exe can't
-# be built on the Linux dev box), then PUBLISHES it so there is always a
-# permanent direct-download link to the newest build:
+# Builds agent_bridge.exe (standard: desktop companion) and
+# agent_bridge_pro.exe (professional: agent-working status pill only) on a
+# real Windows runner (this is why the exes can't be built on the Linux dev
+# box), then PUBLISHES them so there is always a permanent direct-download
+# link to the newest build of each:
 #
 #   https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe
+#   https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge_pro.exe
 #
 # Every push to main makes a new release tagged  build-<run number>  and marks
-# it as GitHub's "Latest" release, so the URL above always serves the freshest
-# exe. The last 3 builds are kept for history; older releases and their tags
+# it as GitHub's "Latest" release, so the URLs above always serve the freshest
+# exes. The last 3 builds are kept for history; older releases and their tags
 # are deleted automatically. The run also keeps a workflow Artifact copy.
 
 on:
@@ -40,8 +43,10 @@ jobs:
         run: |
           Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "cloudflared.exe"
 
-      - name: Build one-file exe
-        run: pyinstaller --clean --noconfirm agent_bridge.spec
+      - name: Build both one-file exes
+        run: |
+          pyinstaller --clean --noconfirm agent_bridge.spec
+          pyinstaller --clean --noconfirm agent_bridge_pro.spec
 
       # Real Win32 / PowerShell checks (clipboard, shell session, /run exit
       # codes + timeouts, launch, guards). Informational: a failure shows up
@@ -56,7 +61,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agent_bridge-windows
-          path: dist/agent_bridge.exe
+          path: |
+            dist/agent_bridge.exe
+            dist/agent_bridge_pro.exe
           if-no-files-found: error
 
       # Publish a release for THIS build and mark it as GitHub's "Latest", so
@@ -68,9 +75,11 @@ jobs:
           name: Build ${{ github.run_number }}
           body: |
             Automated Windows build (commit ${{ github.sha }}).
-            Always-newest download:
-            https://github.com/${{ github.repository }}/releases/latest/download/agent_bridge.exe
-          files: dist/agent_bridge.exe
+            Standard (desktop companion): https://github.com/${{ github.repository }}/releases/latest/download/agent_bridge.exe
+            Professional (status pill only, shows while the agent works): https://github.com/${{ github.repository }}/releases/latest/download/agent_bridge_pro.exe
+          files: |
+            dist/agent_bridge.exe
+            dist/agent_bridge_pro.exe
           make_latest: true
           fail_on_unmatched_files: true
 

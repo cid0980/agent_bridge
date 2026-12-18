@@ -1,5 +1,10 @@
 # Agent Bridge 4.0 · Mahiru for Windows
 
+## Downloads
+
+- Standard (desktop companion): https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe
+- Professional (status pill only — shows while the agent works, nothing when idle): https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge_pro.exe
+
 [Download the latest Windows EXE](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge.exe). Close the previous instance before opening the new one. A restart changes the temporary URL. The dashboard only enables combined Copy after cloudflared registers. Keep the token private: this is full computer access. The [professional build](https://github.com/cid0980/agent_bridge/releases/latest/download/agent_bridge_pro.exe) is the same bridge with no companion: only a small status pill while the agent works, and nothing on the screen when it is idle.
 
 - **Bridge**: connection, activity, separate Stop Mahiru, Open live chat and Stop all & quit (confirm in the native desktop window). The latter closes the tunnel and service, not the browser. Closing the console still exits. **Settings** contains developer and build details, Windows setup and health. Dashboard theme follows Windows or your saved choice.
